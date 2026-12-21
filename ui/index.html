@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>YoutubeDL Studio</title>
-  <link rel="stylesheet" href="style.css?v=4" />
+  <link rel="stylesheet" href="style.css?v=5" />
 </head>
 <body>
   <div class="bg-glow"></div>
@@ -100,10 +100,10 @@
                 <button data-v="webm">WEBM</button>
               </div>
             </div>
-            <label class="toggle" title="Préfère H.264 + AAC : lisible partout (TV, téléphone, montage). Désactivez pour la meilleure qualité possible (AV1/VP9).">
+            <label class="toggle" title="À résolution égale, préfère H.264 + AAC : lisible partout (TV, téléphone, montage). Au-dessus de 1080p, YouTube ne propose généralement que VP9 ou AV1.">
               <input type="checkbox" id="opt-compat" />
               <span class="track"><span class="knob"></span></span>
-              <span>Compatibilité maximale<small>H.264 / AAC, lisible partout</small></span>
+              <span>Compatibilité maximale<small>H.264 / AAC quand il existe</small></span>
             </label>
           </div>
         </div>
@@ -158,7 +158,7 @@
 
             <div class="mini-field" id="sublangs-field">
               <label>Langues des sous-titres</label>
-              <input type="text" id="opt-sublangs" placeholder="fr,en" />
+              <input type="text" id="opt-sublangs" autocomplete="off" placeholder="fr,en" />
             </div>
             <div class="mini-field">
               <label>Nom des fichiers</label>
@@ -175,7 +175,7 @@
             </div>
             <div class="mini-field">
               <label>Limite de vitesse</label>
-              <input type="text" id="opt-rate" placeholder="ex. 5M (vide = illimitée)" />
+              <input type="text" id="opt-rate" autocomplete="off" placeholder="ex. 5M (vide = illimitée)" />
             </div>
             <div class="mini-field">
               <label>Fragments en parallèle</label>
@@ -192,9 +192,9 @@
             <div class="mini-field span2" id="section-field">
               <label>Extrait seulement <i class="hint" title="Garde seulement cette partie, coupée précisément. Format 1:30 ou 1:02:03. Laissez vide pour tout garder.">?</i></label>
               <div class="range">
-                <input type="text" id="opt-start" placeholder="Début (ex. 0:30)" />
+                <input type="text" id="opt-start" autocomplete="off" placeholder="Début (ex. 0:30)" />
                 <span>→</span>
-                <input type="text" id="opt-end" placeholder="Fin (ex. 2:15)" />
+                <input type="text" id="opt-end" autocomplete="off" placeholder="Fin (ex. 2:15)" />
               </div>
             </div>
           </div>
@@ -258,6 +258,6 @@
   </div>
 
   <div class="toasts" id="toasts"></div>
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

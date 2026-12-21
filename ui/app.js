@@ -625,7 +625,7 @@ listen("dl-progress", (ev) => {
   const wasActive = ACTIVE.includes(j.status);
   Object.assign(j, {
     status: p.status, speed: p.speed, eta: p.eta, downloaded: p.downloaded, total: p.total,
-    stream: p.stream, stage: p.stage, file: p.file || j.file, message: p.message,
+    stream: p.stream, stage: p.stage, file: p.file || j.file, message: p.message, resolution: p.resolution,
   });
   if (p.percent != null) j.percent = p.percent;
   if (p.title && (!j.title || j.title === j.req.url)) j.title = p.title;
@@ -683,7 +683,7 @@ function jobHtml(j) {
     <div class="jbody">
       <div class="jtop"><span class="jtitle" title="${esc(j.title)}">${esc(j.title || j.req.url)}</span><span class="jactions">${actions.join("")}</span></div>
       <div class="bar"><span style="width:${pct}%"></span></div>
-      <div class="jsub"><span class="st">${esc(statusText(j))}</span><span>${esc(j.label)}</span><span class="sp">${esc(right)}</span></div>
+      <div class="jsub"><span class="st">${esc(statusText(j))}</span><span>${esc(j.label)}${j.mode === "video" && j.status === "done" && j.resolution ? ` · <b>${esc(j.resolution)}</b>` : ""}</span><span class="sp">${esc(right)}</span></div>
       ${j.status === "error" && j.message ? `<div class="err">${esc(explain(j.message).text)}${explain(j.message).login ? `<br><button class="btn small" data-login>Se connecter à YouTube</button>` : ""}</div>` : ""}
     </div>`;
 }

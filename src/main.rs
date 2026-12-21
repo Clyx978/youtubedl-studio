@@ -535,6 +535,7 @@ struct Progress {
     title: Option<String>,
     stage: Option<String>,
     file: Option<String>,
+    resolution: Option<String>, // réellement obtenue, ex. « 1080p60 »
     message: Option<String>,
 }
 
@@ -555,6 +556,21 @@ fn sanitize(name: &str) -> String {
     if t.is_empty() { "Playlist".into() } else { t.chars().take(120).collect() }
 }
 
+/// Critères de choix de la vidéo. L'ordre compte : la résolution et la fluidité
+/// passent toujours avant le codec, sinon « compatible » finit en 360p.
+fn video_sort(j: &JobRequest) -> String {
+    let res = match j.quality.parse::<u32>() {
+        Ok(h) => format!("res:{h}"),
+        Err(_) => "res".into(),
+    };
+    let codecs = match (j.compat, j.container.as_str()) {
+        (false, _) => "",
+        (true, "webm") => ",vcodec:vp9,acodec:opus",
+        (true, _) => ",vcodec:h264,acodec:m4a",
+    };
+    format!("{res},fps{codecs}")
+}
+
 fn build_args(j: &JobRequest) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
@@ -567,6 +583,8 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         "postprocess:PP|%(progress.status)s|%(progress.postprocessor)s",
         "--print",
         "after_move:FILE|%(filepath)s",
+        "--print",
+        "after_move:RES|%(height)s|%(fps)s",
     ]);
 
     // Nom de fichier
@@ -600,25 +618,7 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         }
     } else {
         push(&["-f", "bv*+ba/b"]);
-        let mut sort: Vec<String> = Vec::new();
-        if let Ok(h) = j.quality.parse::<u32>() {
-            sort.push(format!("res:{h}"));
-        }
-        if j.compat {
-            match j.container.as_str() {
-                "webm" => {
-                    sort.push("vcodec:vp9".into());
-                    sort.push("acodec:opus".into());
-                }
-                _ => {
-                    sort.push("vcodec:h264".into());
-                    sort.push("acodec:m4a".into());
-                }
-            }
-        }
-        if !sort.is_empty() {
-            push(&["-S", &sort.join(",")]);
-        }
+        push(&["-S", &video_sort(j)]);
         push(&["--merge-output-format", &j.container]);
         if j.embed_thumbnail && j.container != "webm" {
             push(&["--embed-thumbnail"]);
@@ -772,6 +772,11 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, mut job: Jo
                 }
             } else if let Some(file) = line.strip_prefix("FILE|") {
                 p.file = Some(file.trim().to_string());
+            } else if let Some((h, fps)) = line.strip_prefix("RES|").and_then(|x| x.split_once('|')) {
+                p.resolution = num(h).map(|h| match num(fps) {
+                    Some(f) if f > 31.0 => format!("{h}p{f:.0}"),
+                    _ => format!("{h}p"),
+                });
             }
         }
 

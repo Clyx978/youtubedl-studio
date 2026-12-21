@@ -284,6 +284,7 @@ kbd {
   width: 100%; background: var(--bg2); border: 1px solid var(--line2); border-radius: 9px; padding: 8px 10px; outline: none; user-select: text;
 }
 .mini-field select option { background: var(--panel-solid); }
+input:-webkit-autofill { -webkit-text-fill-color: var(--text); caret-color: var(--text); transition: background-color 99999s; }
 .mini-field input:focus, .mini-field select:focus { border-color: rgba(140, 60, 255, .6); }
 .mini-field.span2 { grid-column: span 2; }
 .range { display: flex; align-items: center; gap: 10px; }
