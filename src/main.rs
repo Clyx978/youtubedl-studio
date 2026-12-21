@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -65,6 +65,21 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         .or_else(|| which(name))
 }
 
+/// Première version de yt-dlp qui connaît `--js-runtimes`.
+const MIN_YTDLP: [u32; 3] = [2025, 11, 12];
+
+/// Version d'un outil : le mot `word` de la première ligne qu'il affiche.
+fn version_of(path: &Path, args: &[&str], word: usize) -> Option<String> {
+    let o = command(path).args(args).output().ok().filter(|o| o.status.success())?;
+    let l = first_line(&o.stdout);
+    Some(l.split_whitespace().nth(word).unwrap_or(&l).to_string())
+}
+
+fn at_least(version: &str, min: [u32; 3]) -> bool {
+    let mut parts = version.trim_start_matches('v').split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+    [parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0)] >= min
+}
+
 fn ytdlp_path() -> PathBuf {
     find_tool("yt-dlp").unwrap_or_else(|| PathBuf::from("yt-dlp"))
 }
@@ -73,11 +88,19 @@ fn ffmpeg_path() -> PathBuf {
     find_tool("ffmpeg").unwrap_or_else(|| PathBuf::from("ffmpeg"))
 }
 
-/// Runtime JavaScript dont yt-dlp a besoin pour YouTube : Deno de préférence, sinon Node.
+/// Runtime JavaScript dont yt-dlp a besoin pour YouTube : Deno de préférence, sinon
+/// Node. yt-dlp refuse les anciennes versions : elles comptent comme absentes.
 fn js_runtime() -> Option<(&'static str, PathBuf)> {
-    find_tool("deno")
-        .map(|p| ("deno", p))
-        .or_else(|| which("node").map(|p| ("node", p)))
+    static CHECKED: Mutex<Option<(&'static str, PathBuf)>> = Mutex::new(None);
+    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    if !checked.as_ref().is_some_and(|(_, p)| p.is_file()) {
+        let ok = |p: &PathBuf, word, min| version_of(p, &["--version"], word).is_some_and(|v| at_least(&v, min));
+        *checked = find_tool("deno")
+            .filter(|p| ok(p, 1, [2, 3, 0]))
+            .map(|p| ("deno", p))
+            .or_else(|| which("node").filter(|p| ok(p, 0, [22, 0, 0])).map(|p| ("node", p)));
+    }
+    checked.clone()
 }
 
 /// Arguments communs : encodage, runtime JavaScript et emplacement de ffmpeg.
@@ -104,10 +127,47 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
-fn ytdlp() -> Command {
+fn ytdlp(temp: &TempDir) -> Command {
     let mut c = command(ytdlp_path());
     c.args(common_args());
+    if temp.0.is_dir() {
+        c.env("TEMP", &temp.0).env("TMP", &temp.0);
+    }
     c
+}
+
+/// Dossier temporaire d'un yt-dlp. yt-dlp.exe s'y décompresse (30 Mo) et ne
+/// nettoie rien quand on l'arrête de force : on l'efface nous-mêmes.
+struct TempDir(PathBuf);
+
+fn temp_root() -> PathBuf {
+    data_dir().join("tmp")
+}
+
+impl TempDir {
+    fn new() -> TempDir {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let d = temp_root().join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::create_dir_all(&d);
+        TempDir(d)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        remove_dir(&self.0);
+    }
+}
+
+/// Efface un dossier. Un processus tout juste arrêté peut encore tenir un fichier.
+fn remove_dir(path: &Path) -> bool {
+    for _ in 0..15 {
+        if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    false
 }
 
 /// Lignes d'un flux, même mal encodées (`BufRead::lines` s'arrête au premier
@@ -143,25 +203,9 @@ struct ToolStatus {
 }
 
 fn tool_status() -> ToolStatus {
-    let ytdlp = find_tool("yt-dlp").and_then(|p| {
-        command(p)
-            .arg("--version")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| first_line(&o.stdout))
-    });
-    let ffmpeg = find_tool("ffmpeg").and_then(|p| {
-        command(p)
-            .args(["-hide_banner", "-version"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| {
-                let l = first_line(&o.stdout);
-                l.split_whitespace().nth(2).unwrap_or(&l).to_string()
-            })
-    });
+    // Trop ancien : compté comme absent, l'app installe alors le sien.
+    let ytdlp = find_tool("yt-dlp").and_then(|p| version_of(&p, &["--version"], 0)).filter(|v| at_least(v, MIN_YTDLP));
+    let ffmpeg = find_tool("ffmpeg").and_then(|p| version_of(&p, &["-hide_banner", "-version"], 2));
     let js_runtime = js_runtime().map(|(k, _)| k.to_string());
     let mut missing = Vec::new();
     if ytdlp.is_none() {
@@ -215,7 +259,10 @@ struct SetupProgress {
 /// Télécharge `url` dans `dest` en signalant la progression.
 fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<(), String> {
     // Sans délai maximal, une connexion coupée bloquerait l'installation.
+    // TLS de Windows : accepte aussi les antivirus qui inspectent les connexions.
+    let tls = ureq::native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
     let agent = ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(tls))
         .timeout_connect(std::time::Duration::from_secs(20))
         .timeout_read(std::time::Duration::from_secs(30))
         .build();
@@ -424,6 +471,13 @@ fn entry_from(v: &Value) -> Option<Entry> {
     })
 }
 
+/// Résolution comme YouTube la nomme : 1080 pour un Short de 1080×1920 ou un film
+/// de 1920×804.
+fn resolution(width: f64, height: f64) -> u32 {
+    let (long, short) = (width.max(height), width.min(height));
+    short.max(long * 9.0 / 16.0).round() as u32
+}
+
 /// Aplati les playlists imbriquées (ex. onglets d'une chaîne).
 fn collect_entries(v: &Value, out: &mut Vec<Entry>) {
     if let Some(list) = v.get("entries").and_then(Value::as_array) {
@@ -440,7 +494,8 @@ fn collect_entries(v: &Value, out: &mut Vec<Entry>) {
 #[tauri::command]
 async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>) -> Result<MediaInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut c = ytdlp();
+        let temp = TempDir::new();
+        let mut c = ytdlp(&temp);
         c.args(["-J", "--flat-playlist", "--no-warnings"]);
         let session = session::resolve(&app, cookies_browser.as_deref().unwrap_or(""))?;
         c.args(&session.args);
@@ -480,8 +535,10 @@ async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>) -
                 .map(|fs| {
                     fs.iter()
                         .filter(|f| f.get("vcodec").and_then(Value::as_str) != Some("none"))
-                        .filter_map(|f| f.get("height").and_then(Value::as_u64))
-                        .map(|h| h as u32)
+                        .filter_map(|f| {
+                            let h = f.get("height").and_then(Value::as_f64)?;
+                            Some(resolution(f.get("width").and_then(Value::as_f64).unwrap_or(h), h))
+                        })
                         .collect::<HashSet<_>>()
                         .into_iter()
                         .collect()
@@ -611,7 +668,7 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         "--print",
         "after_move:FILE|%(filepath)s",
         "--print",
-        "after_move:RES|%(height)s|%(fps)s",
+        "after_move:RES|%(width)s|%(height)s|%(fps)s",
     ]);
 
     // Nom de fichier
@@ -648,9 +705,15 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         // préférerait MKV pour du VP9 ou de l'AV1, que MP4 accepte très bien.)
         let merge = if j.container == "webm" { "webm/mkv" } else { j.container.as_str() };
         push(&["--merge-output-format", merge]);
-        if j.embed_thumbnail && j.container != "webm" {
+        if j.container == "mkv" {
+            // Aussi quand le site ne donne qu'un seul fichier, sans fusion.
+            push(&["--remux-video", "mkv"]);
+        } else if j.embed_thumbnail && j.container == "mp4" {
             // Un WEBM ne peut pas contenir de miniature.
-            push(&["--embed-thumbnail", "--remux-video", "webm>mkv"]);
+            push(&["--remux-video", "webm>mkv"]);
+        }
+        if j.embed_thumbnail && j.container != "webm" {
+            push(&["--embed-thumbnail"]);
         }
         if j.subtitles {
             let langs = if j.sub_langs.trim().is_empty() { "fr,en" } else { j.sub_langs.trim() };
@@ -714,13 +777,8 @@ impl WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        // Un processus tout juste arrêté peut encore tenir un fichier.
-        for _ in 0..15 {
-            if std::fs::remove_dir_all(&self.path).is_ok() || !self.path.exists() {
-                let _ = std::fs::remove_file(&self.record);
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+        if remove_dir(&self.path) {
+            let _ = std::fs::remove_file(&self.record);
         }
     }
 }
@@ -797,15 +855,18 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         target.push(sanitize(sub));
     }
 
+    let temp = TempDir::new();
     let id = job.id.clone();
     let map = state.map.clone();
+    // Format audio demandé, si une conversion est nécessaire.
+    let audio = (job.mode == "audio" && job.audio_format != "best").then(|| job.audio_format.clone());
     let mut child = {
         // Même verrou que la fermeture : rien ne démarre après elle.
         let mut m = map.lock().unwrap();
         if state.closing.load(Ordering::Relaxed) {
             return Err("L'app se ferme.".into());
         }
-        let child = ytdlp()
+        let child = ytdlp(&temp)
             .args(&session.args)
             .args(build_args(&job))
             .current_dir(&work.path)
@@ -872,11 +933,15 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
                 }
             } else if let Some(file) = line.strip_prefix("FILE|") {
                 files.push(file.to_string());
-            } else if let Some((h, fps)) = line.strip_prefix("RES|").and_then(|x| x.split_once('|')) {
-                p.resolution = num(h).map(|h| match num(fps) {
-                    Some(f) if f > 31.0 => format!("{h}p{f:.0}"),
-                    _ => format!("{h}p"),
-                });
+            } else if let Some(rest) = line.strip_prefix("RES|") {
+                let v: Vec<Option<f64>> = rest.split('|').map(num).collect();
+                if let [w, Some(h), fps] = v[..] {
+                    let r = resolution(w.unwrap_or(h), h);
+                    p.resolution = Some(match fps {
+                        Some(f) if f > 31.0 => format!("{r}p{f:.0}"),
+                        _ => format!("{r}p"),
+                    });
+                }
             } else if !line.trim().is_empty() && !line.starts_with("WARNING") {
                 errors.push(line.trim().to_string());
                 if errors.len() > 20 {
@@ -889,19 +954,32 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         // compte est d'avoir reçu un fichier, annoncé seulement une fois complet.
         let _ = child.wait();
         drop(session);
+        drop(temp);
         let is_cancelled = || map.lock().unwrap().get(&id).map(|r| r.cancelled).unwrap_or(false);
         p.speed = None;
         p.eta = None;
 
+        // La dernière erreur de yt-dlp, la plus utile.
+        let reason = errors
+            .iter()
+            .rev()
+            .find(|l| l.starts_with("ERROR"))
+            .or(errors.last())
+            .map(|e| e.replace("ERROR: ", ""))
+            .unwrap_or_else(|| "Échec du téléchargement".into());
         let mut keep_work = false;
         let result = if is_cancelled() {
             Err(String::new())
         } else if files.is_empty() {
-            let e = errors.iter().rev().find(|l| l.starts_with("ERROR")).or_else(|| errors.last());
-            Err(e.map(|e| e.replace("ERROR: ", "")).unwrap_or_else(|| "Échec du téléchargement".into()))
+            Err(reason)
         } else {
             let mut finish = |file: &String| {
                 let file = work.path.join(file);
+                // yt-dlp annonce un fichier même si la fusion ou la conversion a échoué.
+                let converted = audio.as_ref().is_none_or(|a| file.extension().is_some_and(|e| e.eq_ignore_ascii_case(a)));
+                if !file.is_file() || !converted {
+                    return Err(reason.clone());
+                }
                 let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 let (file, stem) = match section {
                     None => (file, stem),
@@ -974,7 +1052,7 @@ fn kill(pid: u32) {
     let _ = command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
 }
 
-#[tauri::command]
+#[tauri::command(async)] // hors du fil principal : l'arrêt prend un instant
 fn cancel_download(state: State<Downloads>, id: String) {
     let mut map = state.map.lock().unwrap();
     if let Some(r) = map.get_mut(&id) {
@@ -1076,6 +1154,7 @@ fn main() {
         }))
         .setup(|_| {
             session::clean_leftovers();
+            let _ = std::fs::remove_dir_all(temp_root());
             clean_work_dirs();
             Ok(())
         })
@@ -1123,6 +1202,21 @@ mod tests {
     fn lines_survive_bad_encoding() {
         let v: Vec<String> = lines(&b"FILE|\xc9t\xe9.mp4\r\nsuite\n"[..]).collect();
         assert_eq!(v, ["FILE|\u{fffd}t\u{fffd}.mp4", "suite"]);
+    }
+
+    #[test]
+    fn versions_are_compared() {
+        assert!(at_least("2026.12.12.232845", MIN_YTDLP) && at_least("2025.11.12", MIN_YTDLP));
+        assert!(!at_least("2025.10.22", MIN_YTDLP));
+        assert!(at_least("v22.1.0", [22, 0, 0]) && !at_least("v20.19.5", [22, 0, 0]));
+        assert!(at_least("2.10.1", [2, 3, 0]) && !at_least("inconnu", [2, 3, 0]));
+    }
+
+    #[test]
+    fn resolutions_are_named_like_youtube() {
+        for (w, h, want) in [(1920., 1080., 1080), (1080., 1920., 1080), (1920., 804., 1080), (1440., 1080., 1080), (854., 480., 480), (3840., 1608., 2160)] {
+            assert_eq!(resolution(w, h), want, "{w}x{h}");
+        }
     }
 
     #[test]

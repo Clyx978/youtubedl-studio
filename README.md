@@ -2,6 +2,14 @@
 
 Application de bureau (Rust + Tauri) pour télécharger des vidéos et de l'audio YouTube en local, avec **yt-dlp**.
 
+![L'app avec une vidéo analysée et deux téléchargements en cours](captures/accueil.png)
+
+| Une playlist | Les options avancées |
+|---|---|
+| ![Liste des vidéos d'une playlist avec cases à cocher](captures/playlist.png) | ![Options avancées : miniature, sous-titres, extrait…](captures/options.png) |
+
+*Vidéos des captures : films libres de la [Blender Foundation](https://studio.blender.org/films/).*
+
 ## Installer
 
 Téléchargez le Setup de la dernière version dans la page **[Releases](https://github.com/Clyx978/youtubedl-studio/releases/latest)**, puis lancez-le. Il n'est pas signé : si Windows affiche « Windows a protégé votre ordinateur », cliquez sur « Informations complémentaires » puis « Exécuter quand même ». Rien d'autre n'est à installer à la main, et pas besoin des droits administrateur : l'app s'installe pour l'utilisateur courant.

@@ -106,10 +106,13 @@ async function runSetup(missing) {
     </div>`).join("");
   try {
     await invoke("install_tools", { components: missing });
+    // Un antivirus peut les effacer aussitôt : ne pas les retélécharger sans fin.
+    const left = (await invoke("check_tools")).missing;
+    if (left.length) throw `${left.map((c) => COMPONENTS[c].name).join(", ")} : installé, mais ne se lance pas. Un antivirus l'a peut-être bloqué : autorisez YoutubeDL Studio, puis réessayez.`;
     $("#setup").classList.add("hidden");
     toast("Tout est prêt ! Collez un lien pour commencer.", "ok");
   } catch (err) {
-    $("#setup-error").textContent = `${err}\n\nVérifiez votre connexion internet puis réessayez.`;
+    $("#setup-error").textContent = /antivirus/.test(err) ? err : `${err}\n\nVérifiez votre connexion internet puis réessayez.`;
     $("#setup-error").classList.remove("hidden");
     $("#setup-retry").classList.remove("hidden");
   }
@@ -178,6 +181,7 @@ async function analyze() {
   const btn = $("#btn-analyze");
   const run = ++analysis;
   btn.classList.add("loading"); btn.disabled = true;
+  hideClip();
   info = null; renderPreviewLoading(); updateDownloadBtn();
   try {
     const found = await analyzeWithSession(url);
@@ -197,7 +201,12 @@ async function analyze() {
 
 $("#btn-analyze").addEventListener("click", analyze);
 urlInput.addEventListener("keydown", (e) => { if (e.key === "Enter") analyze(); });
-urlInput.addEventListener("paste", () => setTimeout(() => { if (isUrl(urlInput.value)) analyze(); }, 0));
+// Un lien collé remplace l'ancien, au lieu de s'écrire à la suite.
+urlInput.addEventListener("paste", (e) => {
+  const text = (e.clipboardData?.getData("text") || "").trim();
+  if (!isUrl(text)) return;
+  e.preventDefault(); urlInput.value = text; analyze();
+});
 
 async function pasteFromClipboard() {
   let text = "";
@@ -213,11 +222,14 @@ $("#btn-paste").addEventListener("click", pasteFromClipboard);
 
 // Ctrl+V n'importe où (hors champ de saisie) => coller et analyser
 document.addEventListener("keydown", (e) => {
-  const tag = document.activeElement?.tagName;
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+  const typing = document.activeElement?.matches("input:not([type=checkbox])");
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && !typing) {
     e.preventDefault(); pasteFromClipboard();
   }
 });
+
+// « Actualiser » du menu clic droit viderait la file d'attente.
+document.addEventListener("contextmenu", (e) => { if (!e.target.closest("input, .err, .preview p")) e.preventDefault(); });
 
 // Lien déposé sur la fenêtre : l'utiliser, au lieu de quitter l'app pour ce site.
 document.addEventListener("dragover", (e) => e.preventDefault());
@@ -274,7 +286,10 @@ function explain(msg) {
   }
   if (COOKIES_UNREADABLE.test(m)) return { text: "Windows empêche de lire la session de ce navigateur. Connectez-vous plutôt directement dans l'app.", login: true };
   if (/confirm your age|age.restricted/i.test(m)) return { text: "Cette vidéo a une limite d'âge : YouTube demande un compte connecté.", login: true };
-  if (/private video/i.test(m)) return { text: "Cette vidéo est privée : il faut un compte qui y a accès.", login: true };
+  if (/private video|video is private/i.test(m)) return { text: "Cette vidéo est privée : il faut un compte qui y a accès.", login: true };
+  if (/getaddrinfo failed|failed to resolve|network is unreachable/i.test(m)) return { text: "Pas de connexion internet. Vérifiez-la, puis réessayez.", login: false };
+  if (/no space left/i.test(m)) return { text: "Le disque est plein. Libérez de la place, puis réessayez.", login: false };
+  if (/HTTP Error 403/i.test(m)) return { text: "YouTube a refusé le téléchargement. Cliquez sur « Mettre à jour » en haut, puis réessayez.", login: false };
   return { text: m, login: false };
 }
 
@@ -506,11 +521,14 @@ function updateAvailability() {
 
 function renderDest() {
   const el = $("#dest-path");
-  el.textContent = settings.dest || "—";
+  // Marques gauche-droite : sinon « D:\\ » s'affiche à l'envers (voir .dest span).
+  el.textContent = settings.dest ? `\u200e${settings.dest}\u200e` : "—";
   el.title = settings.dest || "";
 }
-$("#btn-browse").addEventListener("click", async () => {
-  const p = await invoke("pick_folder", { start: settings.dest || null });
+$("#btn-browse").addEventListener("click", async (e) => {
+  const b = e.currentTarget; b.disabled = true; // une seule fenêtre de choix à la fois
+  const p = await invoke("pick_folder", { start: settings.dest || null }).catch(() => null);
+  b.disabled = false;
   if (p) { settings.dest = p; save(); renderDest(); }
 });
 $("#btn-open-dest").addEventListener("click", () => settings.dest && invoke("open_path", { path: settings.dest, select: false }));
@@ -578,7 +596,7 @@ $("#btn-download").addEventListener("click", () => {
   if (problem) { toast(problem, "err"); return; }
   const base = baseRequest();
   const label = describe();
-  const add = [];
+  let add = [];
   if (info.kind === "video") {
     add.push({ title: info.title, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: start, sectionEnd: end } });
   } else {
@@ -593,6 +611,11 @@ $("#btn-download").addEventListener("click", () => {
       });
     });
   }
+  // Double-clic : ne pas télécharger deux fois la même chose.
+  const same = (q) => JSON.stringify({ ...q, id: 0, cookiesBrowser: 0 });
+  const waiting = new Set([...jobs.values()].filter((j) => j.status === "queued" || ACTIVE.includes(j.status)).map((j) => same(j.req)));
+  add = add.filter((a) => !waiting.has(same(a.req)));
+  if (!add.length) { toast("Déjà dans la file d'attente."); return; }
   add.forEach((a) => {
     const id = uid();
     jobs.set(id, { id, title: a.title, thumb: a.thumb, label, mode: settings.mode, status: "queued", percent: 0, req: { ...a.req, id } });
@@ -615,7 +638,7 @@ function pump() {
     j.status = "starting"; running++;
     startJob(j).catch((err) => {
       if (tryNextSession(j, String(err))) return;
-      j.status = "error"; j.message = String(err); renderJob(j); updateStats(); pump();
+      j.status = j.cancelled ? "cancelled" : "error"; j.message = String(err); renderJob(j); updateStats(); pump();
     });
     renderJob(j);
   }
@@ -625,12 +648,11 @@ function pump() {
 async function startJob(j) {
   j.chain ||= await sessionChain();
   j.req.cookiesBrowser = j.chain[j.attempt || 0];
-  if (!j.cancelled) await invoke("start_download", { job: j.req });
-  // Annulé pendant la préparation : le téléchargement n'existait pas encore.
-  if (j.cancelled) {
-    await invoke("cancel_download", { id: j.id });
-    if (j.status === "starting") { j.status = "cancelled"; renderJob(j); updateStats(); pump(); }
-  }
+  if (j.cancelled) throw "Annulé";
+  await invoke("start_download", { job: j.req });
+  // Annulé pendant la préparation : le téléchargement n'existait pas encore. S'il
+  // vient de démarrer, le moteur enverra « annulé » une fois tout nettoyé.
+  if (j.cancelled) await invoke("cancel_download", { id: j.id });
 }
 
 // Session refusée : recommence avec la suivante. Faux s'il n'y en a plus.
@@ -685,6 +707,18 @@ function statusText(j) {
   }
 }
 
+// Partie qui change pendant le téléchargement.
+function jobView(j) {
+  let right = "";
+  if (j.status === "downloading") {
+    const size = j.total ? `${fmtBytes(j.downloaded)} / ${fmtBytes(j.total)}` : fmtBytes(j.downloaded);
+    right = [fmtSpeed(j.speed), j.eta != null ? `${fmtEta(j.eta)} restantes` : "", size].filter(Boolean).join(" · ");
+  } else if (j.status === "done" && j.total) right = fmtBytes(j.total);
+
+  const pct = ["done", "processing"].includes(j.status) ? 100 : j.percent || 0;
+  return { right, pct };
+}
+
 function jobHtml(j) {
   const actions = [];
   if (j.status === "done" && j.file) {
@@ -695,13 +729,7 @@ function jobHtml(j) {
   if (j.status === "queued" || ACTIVE.includes(j.status)) actions.push(`<button class="icon-btn danger" data-act="cancel" title="Annuler">${ICON.x}</button>`);
   else actions.push(`<button class="icon-btn danger" data-act="remove" title="Retirer de la liste">${ICON.trash}</button>`);
 
-  let right = "";
-  if (j.status === "downloading") {
-    const size = j.total ? `${fmtBytes(j.downloaded)} / ${fmtBytes(j.total)}` : fmtBytes(j.downloaded);
-    right = [fmtSpeed(j.speed), j.eta != null ? `${fmtEta(j.eta)} restantes` : "", size].filter(Boolean).join(" · ");
-  } else if (j.status === "done" && j.total) right = fmtBytes(j.total);
-
-  const pct = j.status === "done" ? 100 : j.status === "processing" ? 100 : j.percent || 0;
+  const { right, pct } = jobView(j);
   return `
     <div class="jthumb" style="background-image:url('${thumb(j.thumb)}')"><span class="ico">${j.mode === "audio" ? ICON.audio : ICON.video}</span></div>
     <div class="jbody">
@@ -721,14 +749,13 @@ function renderJob(j) {
     $("#queue-list").appendChild(el);
   }
   el.className = `job ${j.status}`;
-  // Mise à jour légère pendant le téléchargement (garde la transition de la barre)
-  const bar = $(".bar span", el);
-  if (bar && el.dataset.status === j.status && j.status === "downloading") {
-    bar.style.width = `${j.percent || 0}%`;
+  // Mise à jour légère : garde la transition de la barre, et le bouton « Annuler »
+  // (recréé sous la souris, il perdrait le clic).
+  if (el.dataset.status === j.status && ACTIVE.includes(j.status)) {
+    const v = jobView(j);
+    $(".bar span", el).style.width = `${v.pct}%`;
     $(".st", el).textContent = statusText(j);
-    const size = j.total ? `${fmtBytes(j.downloaded)} / ${fmtBytes(j.total)}` : fmtBytes(j.downloaded);
-    $(".sp", el).textContent = [fmtSpeed(j.speed), j.eta != null ? `${fmtEta(j.eta)} restantes` : "", size].filter(Boolean).join(" · ");
-    $(".jtitle", el).textContent = j.title || j.req.url;
+    $(".sp", el).textContent = v.right;
   } else {
     el.innerHTML = jobHtml(j);
   }

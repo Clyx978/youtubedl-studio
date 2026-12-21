@@ -1,5 +1,21 @@
 # Historique des versions
 
+## 1.3.1 — 20 décembre 2026
+
+Corrections après une deuxième relecture du code.
+
+- Un yt-dlp, Node ou Deno trop ancien déjà présent sur le PC empêchait l'app de marcher, ou limitait la qualité : elle installe maintenant les siens.
+- Annuler un téléchargement laissait 30 Mo de fichiers temporaires à chaque fois.
+- Extrait MKV ou WEBM avec sous-titres : quelques secondes vides au début.
+- MKV choisi pouvait donner un MP4 quand la vidéo n'existe qu'en un seul fichier.
+- Coller un nouveau lien l'écrivait à la suite de l'ancien.
+- F5 ou « Actualiser » vidait la file alors que les téléchargements continuaient.
+- Les Shorts étaient annoncés en « 1920p » : c'est du 1080p.
+- Fusion ou conversion ratée (disque plein…) : la vraie erreur s'affiche.
+- Composant bloqué par un antivirus : l'app l'explique, au lieu de le retélécharger sans fin. L'installation des composants accepte aussi les antivirus qui inspectent les connexions.
+- Sessions Opera et Firefox (Microsoft Store) reconnues.
+- Un clic sur « Annuler » pouvait être ignoré, et un double-clic sur « Télécharger » lançait deux fois la même vidéo.
+
 ## 1.3.0 — 20 décembre 2026
 
 Corrections après une relecture complète du code.

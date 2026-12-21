@@ -141,7 +141,8 @@ pub fn resolve(app: &AppHandle, source: &str) -> Result<Session, String> {
             // Navigateurs dérivés de Firefox : yt-dlp les lit si on donne le profil.
             let spec = match firefox_like(browser) {
                 Some(profile) => format!("firefox:{}", profile.display()),
-                None => match chromium_like(browser).and_then(|(_, p)| p) {
+                // yt-dlp ne gère pas les profils d'Opera : il cherche la clé au mauvais endroit.
+                None => match chromium_like(browser).and_then(|(_, p)| p).filter(|_| browser != "opera") {
                     Some(profile) => format!("{browser}:{}", profile.display()),
                     None => browser.to_string(),
                 },
@@ -178,9 +179,16 @@ fn firefox_like(id: &str) -> Option<PathBuf> {
         "waterfox" => "Waterfox",
         _ => return None,
     };
-    let profiles = dirs::config_dir()?.join(folder).join("Profiles");
-    std::fs::read_dir(profiles)
-        .ok()?
+    let mut roots = vec![dirs::config_dir()?.join(folder).join("Profiles")];
+    if id == "firefox" {
+        // Firefox installé depuis le Microsoft Store.
+        let store = "Packages\\Mozilla.Firefox_n80bbvh6b1yt2\\LocalCache\\Roaming\\Mozilla\\Firefox\\Profiles";
+        roots.push(dirs::data_local_dir()?.join(store));
+    }
+    roots
+        .iter()
+        .filter_map(|r| std::fs::read_dir(r).ok())
+        .flatten()
         .flatten()
         .filter_map(|e| {
             let m = std::fs::metadata(e.path().join("cookies.sqlite")).ok()?;
