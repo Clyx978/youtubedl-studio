@@ -102,7 +102,7 @@ const TR = {
   "Compte connecté dans l'app": ["Account signed in to the app", "Cuenta conectada en la app", "In der App angemeldetes Konto", "Conta conectada no app"],
   "Compte de l'app (à connecter)": ["App account (not signed in)", "Cuenta de la app (sin conectar)", "App-Konto (nicht angemeldet)", "Conta do app (não conectada)"],
   "(souvent bloqué par Windows)": ["(often blocked by Windows)", "(Windows suele bloquearlo)", "(oft von Windows blockiert)", "(muitas vezes bloqueado pelo Windows)"],
-  "Projet fait entièrement par Claude (IA d'Anthropic), guidé par les idées de Clyx978.": ["Made entirely by Claude (Anthropic's AI), guided by Clyx978's ideas.", "Hecho por completo por Claude (la IA de Anthropic), guiado por las ideas de Clyx978.", "Vollständig von Claude (der KI von Anthropic) erstellt, geleitet von den Ideen von Clyx978.", "Feito inteiramente pelo Claude (a IA da Anthropic), guiado pelas ideias de Clyx978."],
+  "Code fait par Claude (IA d'Anthropic).": ["Code written by Claude (Anthropic's AI).", "Código escrito por Claude (la IA de Anthropic).", "Code geschrieben von Claude (der KI von Anthropic).", "Código escrito pelo Claude (a IA da Anthropic)."],
 
   // Bouton de téléchargement
   "Télécharger": ["Download", "Descargar", "Herunterladen", "Baixar"],
@@ -229,6 +229,7 @@ const TR = {
   "L'app se ferme.": ["The app is closing.", "La app se está cerrando.", "Die App wird geschlossen.", "O app está fechando."],
   "Échec du téléchargement": ["Download failed", "La descarga falló", "Download fehlgeschlagen", "Falha no download"],
   "{0}. La vidéo est restée dans {1}": ["{0}. The video was left in {1}", "{0}. El vídeo se quedó en {1}", "{0}. Das Video liegt noch in {1}", "{0}. O vídeo ficou em {1}"],
+  "Introuvable, déplacé ou supprimé : {0}": ["Not found, moved or deleted: {0}", "No encontrado, movido o eliminado: {0}", "Nicht gefunden, verschoben oder gelöscht: {0}", "Não encontrado, movido ou excluído: {0}"],
   "yt-dlp n'a produit aucun fichier.": ["yt-dlp did not produce any file.", "yt-dlp no generó ningún archivo.", "yt-dlp hat keine Datei erzeugt.", "O yt-dlp não gerou nenhum arquivo."],
   "Temps invalide : « {0} ». Écrivez par exemple 1:30.": ["Invalid time: “{0}”. Write for example 1:30.", "Tiempo no válido: «{0}». Escribe, por ejemplo, 1:30.", "Ungültige Zeit: „{0}“. Schreiben Sie zum Beispiel 1:30.", "Tempo inválido: “{0}”. Escreva, por exemplo, 1:30."],
   "La fin de l'extrait doit être après le début.": ["The end of the clip must be after its start.", "El final del fragmento debe ir después del inicio.", "Das Ende des Ausschnitts muss nach dem Anfang liegen.", "O fim do trecho deve vir depois do início."],

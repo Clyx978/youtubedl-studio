@@ -73,6 +73,8 @@ function fmtBytes(b) {
 const decimal = (n, digits) => (lang === "en" ? n.toFixed(digits) : n.toFixed(digits).replace(".", ","));
 const fmtSpeed = (b) => (b ? `${fmtBytes(b)}/s` : "");
 function fmtEta(s) { if (s == null) return ""; return s < 60 ? `${Math.round(s)} s` : fmtDur(s); }
+// Un vrai titre ne se traduit pas, même s'il ressemble à un texte de l'app.
+const titleText = (t) => (t === "Sans titre" ? L(t) : String(t ?? ""));
 const isUrl = (s) => /^https?:\/\/\S+$/i.test((s || "").trim());
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
@@ -196,7 +198,7 @@ async function updateAll() {
   const errors = [];
   let news = false;
   await invoke("update_ytdlp").then(
-    (out) => { news = !/up to date|already satisfied|à jour/i.test(out); },
+    (out) => { news = /Updated yt-dlp|Successfully installed/i.test(out); },
     (err) => errors.push(`yt-dlp: ${String(err).trim().slice(0, 200)}`));
   try {
     const u = await invoke("check_updates");
@@ -296,6 +298,16 @@ urlInput.addEventListener("paste", (e) => {
   e.preventDefault(); urlInput.value = text; analyze();
 });
 
+// Lien effacé : son analyse, ou celle en cours, n'a plus lieu d'être.
+urlInput.addEventListener("input", () => {
+  if (urlInput.value.trim()) return;
+  analysis++;
+  info = null; lastError = null; known = new Map(); selected = new Set(); filter = ""; sampling = false;
+  $("#btn-analyze").classList.remove("loading"); $("#btn-analyze").disabled = false;
+  preview.className = "preview empty"; preview.replaceChildren(emptyState);
+  updateDownloadBtn(); updateAvailability();
+});
+
 async function pasteFromClipboard() {
   let text = "";
   try { text = (await invoke("read_clipboard")) || ""; } catch { /* rien */ }
@@ -347,6 +359,7 @@ $("#clip-dismiss").addEventListener("click", hideClip);
 // Rendu de l'aperçu
 // ---------------------------------------------------------------------------
 const preview = $("#preview");
+const emptyState = preview.firstElementChild;
 
 function renderPreviewLoading() {
   preview.className = "preview filled";
@@ -480,7 +493,7 @@ function renderPreview() {
   if (info.kind === "video") {
     const top = info.heights[0];
     const tags = [];
-    if (top) tags.push(`<span class="tag hl">${esc(L("Jusqu'à {0}", top >= 2160 ? "4K" : top + "p"))}</span>`);
+    if (top) tags.push(`<span class="tag hl">${esc(L("Jusqu'à {0}", top >= 4320 ? "8K" : top >= 2160 ? "4K" : top + "p"))}</span>`);
     tags.push(`<span class="tag size-now hidden"></span>`);
     preview.innerHTML = `
       <div class="video-card">
@@ -488,7 +501,7 @@ function renderPreview() {
           ${info.duration ? `<span class="dur">${fmtDur(info.duration)}</span>` : ""}
         </div>
         <div class="vinfo">
-          <h3 title="${esc(Lmsg(info.title))}">${esc(Lmsg(info.title))}</h3>
+          <h3 title="${esc(titleText(info.title))}">${esc(titleText(info.title))}</h3>
           <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}${info.duration ? `<span>${fmtDur(info.duration)}</span>` : ""}</div>
           <div class="tags">${tags.join("")}</div>
         </div>
@@ -500,7 +513,7 @@ function renderPreview() {
         <div class="pl-head">
           <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')"><div class="badge">${info.entries.length}<br><small>${L("vidéos")}</small></div></div>
           <div class="vinfo">
-            <h3 title="${esc(Lmsg(info.title))}">${esc(Lmsg(info.title))}</h3>
+            <h3 title="${esc(titleText(info.title))}">${esc(titleText(info.title))}</h3>
             <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span>${L("{0} vidéos", info.entries.length)}</span>${total ? `<span>${L("{0} au total", fmtDur(total))}</span>` : ""}<span class="size-now"></span></div>
           </div>
         </div>
@@ -540,7 +553,7 @@ function renderPlaylistItems() {
         <input type="checkbox" class="check" ${on ? "checked" : ""} tabindex="-1"/>
         <span class="idx">${i + 1}</span>
         <span class="mini" style="background-image:url('${thumb(e.thumbnail)}')"></span>
-        <span class="t" title="${esc(Lmsg(e.title))}">${esc(Lmsg(e.title))}</span>
+        <span class="t" title="${esc(titleText(e.title))}">${esc(titleText(e.title))}</span>
         <span class="d">${fmtDur(e.duration)}</span>
       </div>`);
   });
@@ -608,6 +621,8 @@ function updateAvailability() {
   $("#section-field").classList.toggle("disabled", !!(info && info.kind === "playlist"));
 }
 
+const openPath = (path, select) => invoke("open_path", { path, select }).catch((err) => toast(Lmsg(err), "err"));
+
 function renderDest() {
   const el = $("#dest-path");
   // Marques gauche-droite : sinon « D:\\ » s'affiche à l'envers (voir .dest span).
@@ -620,7 +635,7 @@ $("#btn-browse").addEventListener("click", async (e) => {
   b.disabled = false;
   if (p) { settings.dest = p; save(); renderDest(); }
 });
-$("#btn-open-dest").addEventListener("click", () => settings.dest && invoke("open_path", { path: settings.dest, select: false }));
+$("#btn-open-dest").addEventListener("click", () => settings.dest && openPath(settings.dest, false));
 
 // ---------------------------------------------------------------------------
 // Création des téléchargements
@@ -778,7 +793,7 @@ function notifyDone(j) {
   const anyLeft = [...jobs.values()].some((x) => x.status === "queued" || ACTIVE.includes(x.status));
   if (!anyLeft) {
     const n = [...jobs.values()].filter((x) => x.status === "done").length;
-    toast(n > 1 ? L("Tous les téléchargements sont terminés ✓") : L("Terminé : {0}", Lmsg(j.title)), "ok");
+    toast(n > 1 ? L("Tous les téléchargements sont terminés ✓") : L("Terminé : {0}", titleText(j.title)), "ok");
   }
 }
 
@@ -824,7 +839,7 @@ function jobHtml(j) {
   return `
     <div class="jthumb" style="background-image:url('${thumb(j.thumb)}')"><span class="ico">${j.mode === "audio" ? ICON.audio : ICON.video}</span></div>
     <div class="jbody">
-      <div class="jtop"><span class="jtitle" title="${esc(Lmsg(j.title))}">${esc(Lmsg(j.title) || j.req.url)}</span><span class="jactions">${actions.join("")}</span></div>
+      <div class="jtop"><span class="jtitle" title="${esc(titleText(j.title))}">${esc(titleText(j.title) || j.req.url)}</span><span class="jactions">${actions.join("")}</span></div>
       <div class="bar"><span style="width:${pct}%"></span></div>
       <div class="jsub"><span class="st">${esc(statusText(j))}</span><span>${esc(describe(j.req))}${j.mode === "video" && j.status === "done" && j.resolution ? ` · <b>${esc(j.resolution)}</b>` : ""}</span><span class="sp">${esc(right)}</span></div>
       ${j.status === "error" && j.message ? `<div class="err">${esc(explain(j.message).text)}${explain(j.message).login ? `<br><button class="btn small" data-login>${esc(L("Se connecter à YouTube"))}</button>` : ""}</div>` : ""}
@@ -905,8 +920,8 @@ $("#queue-list").addEventListener("click", (e) => {
     case "remove":
       jobs.delete(j.id); document.getElementById(`job-${j.id}`)?.remove(); renderQueue();
       break;
-    case "play": invoke("open_path", { path: j.file, select: false }); break;
-    case "reveal": invoke("open_path", { path: j.file, select: true }); break;
+    case "play": openPath(j.file, false); break;
+    case "reveal": openPath(j.file, true); break;
   }
 });
 

@@ -1,5 +1,22 @@
 # Historique des versions
 
+## 1.5.1 — 21 décembre 2026
+
+Corrections après une troisième relecture complète du code.
+
+- Effacer le lien vide aussi l'analyse, au lieu de garder l'ancienne vidéo prête à télécharger.
+- Une vidéo dont des morceaux manquaient était annoncée comme terminée : l'app affiche maintenant une erreur.
+- Dans les autres langues que le français, certains titres de vidéos étaient traduits à l'écran.
+- « Mettre à jour » échouait si une analyse était en cours.
+- Extrait impossible pour les vidéos dont la largeur ou la hauteur est impaire.
+- Titres très longs (TikTok, Facebook…) : le téléchargement échouait.
+- Quand un lien donne plusieurs fichiers, un seul raté faisait perdre les suivants.
+- Fermer la fenêtre de connexion sans se connecter garde la session d'avant.
+- Se déconnecter de YouTube pouvait afficher une erreur alors que c'était fait.
+- Ouvrir un fichier déplacé ou supprimé l'explique, au lieu d'ouvrir le dossier Documents.
+- Si yt-dlp plante pendant l'analyse, l'app réessaie une fois et affiche la vraie raison.
+- Petits défauts : vidéos 8K annoncées en 4K, miniatures vides sur la page « Playlists » d'une chaîne, playlists au nom réservé par Windows, message de fin de mise à jour.
+
 ## 1.5.0 — 21 décembre 2026
 
 - L'app parle français, anglais, espagnol, allemand et portugais. Elle prend la langue de Windows, et un menu en haut permet d'en changer.

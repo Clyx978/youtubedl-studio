@@ -4,7 +4,7 @@
 
 Windows-Desktop-App (Rust + Tauri), die YouTube-Videos und -Audio mit **yt-dlp** auf Ihren PC herunterlädt.
 
-> **Dieses Projekt wird vollständig von [Claude](https://claude.com), der KI von Anthropic, erstellt**: Code, Oberfläche, Tests, Übersetzungen und Texte. Clyx978 leitet das Projekt nur und bringt die Ideen ein.
+> Der Code dieses Projekts ist von [Claude](https://claude.com), der KI von Anthropic, geschrieben.
 
 ![Die App mit einem analysierten Video und zwei Downloads](captures/accueil-en.png)
 

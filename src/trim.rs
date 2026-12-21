@@ -113,6 +113,7 @@ fn ffmpeg(args: &[String], on: &mut dyn FnMut(Option<u32>, f64)) -> Result<(), S
         .spawn()
         .map_err(|e| e.to_string())?;
     on(Some(child.id()), 0.0);
+    let mut secs = 0.0;
     let mut stderr = child.stderr.take().unwrap();
     let errors = std::thread::spawn(move || {
         let mut b = Vec::new();
@@ -121,10 +122,13 @@ fn ffmpeg(args: &[String], on: &mut dyn FnMut(Option<u32>, f64)) -> Result<(), S
     });
     for line in lines(child.stdout.take().unwrap()) {
         if let Some(us) = line.strip_prefix("out_time_us=").and_then(|x| x.trim().parse::<f64>().ok()) {
-            on(None, us / 1e6);
+            secs = us / 1e6;
+            on(None, secs);
         }
     }
     let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    // Windows peut redonner ce numéro à un autre programme : « Annuler » l'oublie.
+    on(Some(0), secs);
     let errors = errors.join().unwrap_or_default();
     if ok { Ok(()) } else { Err(format!("Découpage impossible : {errors}")) }
 }
@@ -195,15 +199,17 @@ pub fn cut(src: &Path, section: Section, on: &mut dyn FnMut(Option<u32>, f64)) -
         }
     }
 
+    // H.264 et H.265 refusent une largeur ou une hauteur impaire, que VP9 et AV1 acceptent.
+    let even = "crop=trunc(iw/2)*2:trunc(ih/2)*2";
     let mut a;
     if let Some((index, ten_bits)) = media.video {
         a = strings(&["-ss", &ss, "-i", &input, "-t", &t, "-map", &format!("0:{index}"), "-map", "0:a?"]);
         a.extend(if ext == "webm" {
             strings(&["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-deadline", "realtime", "-cpu-used", "4", "-row-mt", "1", "-c:a", "libopus", "-b:a", "160k"])
         } else if ten_bits {
-            strings(&["-c:v", "libx265", "-crf", "18", "-preset", "fast", "-tag:v", "hvc1", "-x265-params", "log-level=error", "-c:a", "aac", "-b:a", "256k"])
+            strings(&["-vf", even, "-c:v", "libx265", "-crf", "18", "-preset", "fast", "-tag:v", "hvc1", "-x265-params", "log-level=error", "-c:a", "aac", "-b:a", "256k"])
         } else {
-            strings(&["-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k"])
+            strings(&["-vf", even, "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k"])
         });
         if ext == "mp4" {
             a.extend(strings(&["-movflags", "+faststart"]));
@@ -387,6 +393,29 @@ mod tests {
     fn cut_mkv_subtitles_stay_in_sync() { check_subtitles("mkv", &["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-c:s", "srt"]); }
     #[test]
     fn cut_webm_subtitles_stay_in_sync() { check_subtitles("webm", &["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-c:a", "libopus", "-c:s", "webvtt"]); }
+
+    #[test]
+    fn cut_odd_dimensions() {
+        let dir = std::env::temp_dir().join(format!("ydl-trim-odd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for pix in ["yuv420p", "yuv420p10le"] {
+            let o = command("ffmpeg").current_dir(&dir)
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=4", "-vf"])
+                .arg(format!("scale=321:181,format={pix}"))
+                .args(["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "odd.mp4"])
+                .output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let src = dir.join("odd.mp4");
+            assert_eq!(json(&src)["streams"][0]["width"], 321);
+            let section = Section::parse("0:01", "0:03").unwrap().unwrap();
+            let mut last_pid = None;
+            let (out, _) = cut(&src, section, &mut |pid, _| last_pid = pid.or(last_pid)).unwrap();
+            let v = json(&out);
+            assert_eq!((v["streams"][0]["width"].as_u64(), v["streams"][0]["height"].as_u64()), (Some(320), Some(180)));
+            assert_eq!(last_pid, Some(0), "le numéro de ffmpeg doit être oublié");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cut_mp4() { check("mp4", &["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"], "mp4", true); }

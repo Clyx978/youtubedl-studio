@@ -4,7 +4,7 @@
 
 Windows desktop app (Rust + Tauri) to download YouTube videos and audio to your PC, with **yt-dlp**.
 
-> **This project is made entirely by [Claude](https://claude.com), Anthropic's AI**: code, interface, tests, translations and text. Clyx978 only guides the project and brings the ideas.
+> The code of this project is written by [Claude](https://claude.com), Anthropic's AI.
 
 ![The app with an analyzed video and two downloads](captures/accueil-en.png)
 

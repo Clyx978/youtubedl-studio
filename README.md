@@ -4,7 +4,7 @@
 
 Application de bureau (Rust + Tauri) pour télécharger des vidéos et de l'audio YouTube en local, avec **yt-dlp**.
 
-> **Ce projet est fait entièrement par [Claude](https://claude.com), l'IA d'Anthropic** : code, interface, tests, traductions et textes. Clyx978 ne fait que guider le projet et donner les idées.
+> Le code de ce projet est fait par [Claude](https://claude.com), l'IA d'Anthropic.
 
 ![L'app avec une vidéo analysée et deux téléchargements en cours](captures/accueil.png)
 

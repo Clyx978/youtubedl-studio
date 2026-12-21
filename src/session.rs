@@ -260,18 +260,41 @@ pub async fn youtube_status(app: AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-fn forget(app: &AppHandle) {
+fn domain(c: &Cookie<'static>) -> String {
+    c.domain().unwrap_or("").trim_start_matches('.').to_string()
+}
+
+/// `Cookie::domain()` retire un point initial, et WebView2 distingue
+/// « .youtube.com » (sous-domaines compris) de « youtube.com ».
+fn dotted(c: &Cookie<'static>) -> Cookie<'static> {
+    let mut dotted = c.clone();
+    dotted.set_domain(format!("..{}", domain(c)));
+    dotted
+}
+
+/// Efface la session et renvoie ses cookies.
+fn forget(app: &AppHandle) -> Vec<Cookie<'static>> {
+    let Some(w) = app.get_webview_window("main") else { return vec![] };
+    let mut cookies = w.cookies().unwrap_or_default();
+    cookies.retain(|c| domain(c).ends_with("youtube.com") || domain(c).contains("google."));
+    for c in &cookies {
+        let _ = w.delete_cookie(dotted(c));
+        let _ = w.delete_cookie(c.clone());
+    }
+    cookies
+}
+
+/// Remet la session d'avant après une connexion abandonnée.
+fn restore(app: &AppHandle, cookies: Vec<Cookie<'static>>) {
     let Some(w) = app.get_webview_window("main") else { return };
-    for c in w.cookies().unwrap_or_default() {
-        let d = c.domain().unwrap_or("").trim_start_matches('.').to_string();
-        if d.ends_with("youtube.com") || d.contains("google.") {
-            // `Cookie::domain()` retire un point initial, et WebView2 distingue
-            // « .youtube.com » de « youtube.com » : on efface les deux formes.
-            let mut dotted = c.clone();
-            dotted.set_domain(format!("..{d}"));
-            let _ = w.delete_cookie(dotted);
-            let _ = w.delete_cookie(c);
-        }
+    if !is_logged_in(&cookies) {
+        return;
+    }
+    forget(app);
+    for c in cookies {
+        // Ceux-là sont liés à une seule adresse, sans les sous-domaines.
+        let one_host = c.name().starts_with("__Host-") || domain(&c).starts_with("accounts.");
+        let _ = w.set_cookie(if one_host { c } else { dotted(&c) });
     }
 }
 
@@ -279,10 +302,14 @@ fn forget(app: &AppHandle) {
 pub async fn youtube_logout(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         forget(&app);
-        if is_logged_in(&youtube_cookies(&app)) {
-            return Err("La déconnexion a échoué.".to_string());
+        // WebView2 efface un peu après avoir répondu.
+        for _ in 0..15 {
+            if !is_logged_in(&youtube_cookies(&app)) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        Ok(())
+        Err("La déconnexion a échoué.".to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -301,8 +328,8 @@ pub async fn youtube_login(app: AppHandle) -> Result<bool, String> {
         return Err("La fenêtre de connexion est déjà ouverte.".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        forget(&app);
-        WebviewWindowBuilder::new(&app, "login", WebviewUrl::External(LOGIN_URL.parse().unwrap()))
+        let before = forget(&app);
+        let window = WebviewWindowBuilder::new(&app, "login", WebviewUrl::External(LOGIN_URL.parse().unwrap()))
             .title(login_title())
             .inner_size(540.0, 760.0)
             .center()
@@ -311,8 +338,11 @@ pub async fn youtube_login(app: AppHandle) -> Result<bool, String> {
                 // Affiche le site réel dans le titre, faute de barre d'adresse.
                 let _ = w.set_title(&format!("{} — {}", login_title(), p.url().host_str().unwrap_or("")));
             })
-            .build()
-            .map_err(|e| e.to_string())?;
+            .build();
+        if let Err(e) = window {
+            restore(&app, before);
+            return Err(e.to_string());
+        }
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let ok = is_logged_in(&youtube_cookies(&app));
@@ -325,6 +355,7 @@ pub async fn youtube_login(app: AppHandle) -> Result<bool, String> {
                 return Ok(true);
             }
             if window.is_none() {
+                restore(&app, before);
                 return Ok(false);
             }
         }

@@ -4,7 +4,7 @@
 
 Aplicativo de desktop para Windows (Rust + Tauri) que baixa vídeos e áudio do YouTube no seu PC, com o **yt-dlp**.
 
-> **Este projeto é feito inteiramente pelo [Claude](https://claude.com), a IA da Anthropic**: código, interface, testes, traduções e textos. Clyx978 apenas guia o projeto e traz as ideias.
+> O código deste projeto é escrito pelo [Claude](https://claude.com), a IA da Anthropic.
 
 ![O app com um vídeo analisado e dois downloads](captures/accueil-en.png)
 

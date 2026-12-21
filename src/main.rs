@@ -326,7 +326,31 @@ fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<
             return Err("Téléchargement incomplet, réessayez.".into());
         }
     }
-    std::fs::rename(&tmp, dest).map_err(|e| e.to_string())
+    replace_file(&tmp, dest).map_err(|e| e.to_string())
+}
+
+/// Met `new` à la place de `target`. Windows refuse d'écraser un programme en cours
+/// d'utilisation (une analyse, par exemple), mais accepte de le renommer.
+fn replace_file(new: &Path, target: &Path) -> std::io::Result<()> {
+    let Err(error) = std::fs::rename(new, target) else { return Ok(()) };
+    let stamp = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_millis()).unwrap_or(0);
+    let old = target.with_extension(format!("{stamp}.old"));
+    std::fs::rename(target, &old).map_err(|_| error)?;
+    if let Err(e) = std::fs::rename(new, target) {
+        let _ = std::fs::rename(&old, target);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&old); // encore utilisé : effacé au prochain lancement
+    Ok(())
+}
+
+/// Efface les anciens outils remplacés pendant qu'ils servaient.
+fn clean_old_tools() {
+    for f in std::fs::read_dir(tools_dir()).into_iter().flatten().flatten() {
+        if f.path().extension().is_some_and(|e| e == "old") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
 }
 
 /// Extrait de l'archive les fichiers dont le nom (sans dossier) est dans `wanted`.
@@ -343,7 +367,7 @@ fn extract(zip_path: &Path, wanted: &[&str], out_dir: &Path) -> Result<(), Strin
             let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
             drop(out);
-            std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+            replace_file(&tmp, &target).map_err(|e| e.to_string())?;
             found += 1;
         }
     }
@@ -638,7 +662,7 @@ fn best_thumb(v: &Value) -> Option<String> {
 
 fn entry_from(v: &Value) -> Option<Entry> {
     let id = s(v, "id");
-    let is_yt = s(v, "ie_key").map(|k| k.starts_with("Youtube")).unwrap_or(false);
+    let is_yt = s(v, "ie_key").is_some_and(|k| k == "Youtube"); // et pas « YoutubeTab », une playlist
     let url = s(v, "webpage_url")
         .or_else(|| s(v, "url").filter(|u| u.starts_with("http")))
         .or_else(|| id.clone().filter(|_| is_yt).map(|i| format!("https://www.youtube.com/watch?v={i}")))
@@ -677,24 +701,37 @@ fn collect_entries(v: &Value, out: &mut Vec<Entry>) {
     }
 }
 
+/// Début du message affiché quand yt-dlp.exe lui-même a planté.
+const CRASH: &str = "[PYI-";
+
+/// La raison d'un échec : la dernière erreur de yt-dlp, la plus utile, sinon la
+/// dernière ligne. Celle d'un plantage n'explique rien : la précédente, oui.
+fn reason(errors: &[String]) -> Option<String> {
+    let last = |f: &dyn Fn(&str) -> bool| errors.iter().map(|l| l.trim()).rev().find(|l| !l.is_empty() && f(l));
+    last(&|l| l.starts_with("ERROR"))
+        .or_else(|| last(&|l| !l.starts_with(CRASH)))
+        .or_else(|| last(&|_| true))
+        .map(|l| l.replace("ERROR: ", "").trim().to_string())
+}
+
 #[tauri::command]
 async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>) -> Result<MediaInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let temp = TempDir::new();
-        let mut c = ytdlp(&temp);
-        c.args(["-J", "--flat-playlist", "--no-warnings"]);
         let session = session::resolve(&app, cookies_browser.as_deref().unwrap_or(""))?;
-        c.args(&session.args);
-        c.arg("--").arg(url.trim());
-        let out = c.output().map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
+        let run = || {
+            let temp = TempDir::new();
+            let mut c = ytdlp(&temp);
+            c.args(["-J", "--flat-playlist", "--no-warnings"]).args(&session.args).arg("--").arg(url.trim());
+            c.output().map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))
+        };
+        let mut out = run()?;
+        // yt-dlp.exe plante parfois au démarrage, sans rapport avec le lien.
+        if !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(CRASH) {
+            out = run()?;
+        }
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let msg = err
-                .lines()
-                .rev()
-                .find(|l| l.contains("ERROR"))
-                .unwrap_or_else(|| err.lines().last().unwrap_or("Erreur inconnue"));
-            return Err(msg.replace("ERROR: ", "").trim().to_string());
+            let err: Vec<String> = String::from_utf8_lossy(&out.stderr).lines().map(str::to_string).collect();
+            return Err(reason(&err).unwrap_or_else(|| "Erreur inconnue".into()));
         }
         let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Réponse illisible : {e}"))?;
         let is_playlist = v.get("_type").and_then(Value::as_str) == Some("playlist") || v.get("entries").is_some();
@@ -818,7 +855,16 @@ fn sanitize(name: &str) -> String {
     // Windows retire l'espace ou le point final d'un nom de dossier : couper d'abord.
     let t: String = cleaned.trim().chars().take(120).collect();
     let t = t.trim_end_matches([' ', '.']);
-    if t.is_empty() { "Playlist".into() } else { t.into() }
+    if t.is_empty() {
+        return "Playlist".into();
+    }
+    // Noms réservés par Windows, même suivis d'une extension.
+    let base = t.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let numbered = |p: &str| base.strip_prefix(p).is_some_and(|n| n.len() == 1 && n != "0" && n.chars().all(|c| c.is_ascii_digit()));
+    if ["CON", "PRN", "AUX", "NUL"].contains(&base.as_str()) || numbered("COM") || numbered("LPT") {
+        return format!("_{t}");
+    }
+    t.into()
 }
 
 /// Critères de choix de la vidéo. L'ordre compte : la résolution et la fluidité
@@ -843,6 +889,8 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     push(&["--no-playlist", "--newline", "--progress", "--no-colors", "--no-simulate"]);
     // Une miniature ou un sous-titre en échec ne doit pas faire perdre la vidéo.
     push(&["--ignore-errors"]);
+    // Par défaut, yt-dlp saute sans rien dire un morceau introuvable : vidéo trouée.
+    push(&["--abort-on-unavailable-fragments"]);
     push(&[
         "--progress-template",
         "download:PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s",
@@ -854,12 +902,13 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         "after_move:RES|%(width)s|%(height)s|%(fps)s",
     ]);
 
-    // Nom de fichier
+    // Nom de fichier. Windows le limite à 255 caractères, et certains sites donnent
+    // toute la légende comme titre (YouTube s'arrête à 100).
     let name = match j.template.as_str() {
-        "title_id" => "%(title)s [%(id)s]",
-        "channel_title" => "%(uploader)s - %(title)s",
-        "date_title" => "%(upload_date>%Y-%m-%d)s - %(title)s",
-        _ => "%(title)s",
+        "title_id" => "%(title).120s [%(id)s]",
+        "channel_title" => "%(uploader).60s - %(title).120s",
+        "date_title" => "%(upload_date>%Y-%m-%d)s - %(title).120s",
+        _ => "%(title).120s",
     };
     let mut out = String::new();
     if let Some(i) = j.index {
@@ -1142,14 +1191,7 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         p.speed = None;
         p.eta = None;
 
-        // La dernière erreur de yt-dlp, la plus utile.
-        let reason = errors
-            .iter()
-            .rev()
-            .find(|l| l.starts_with("ERROR"))
-            .or(errors.last())
-            .map(|e| e.replace("ERROR: ", ""))
-            .unwrap_or_else(|| "Échec du téléchargement".into());
+        let reason = reason(&errors).unwrap_or_else(|| "Échec du téléchargement".into());
         let mut keep_work = false;
         let result = if is_cancelled() {
             Err(String::new())
@@ -1198,14 +1240,23 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
                     format!("{e}. La vidéo est restée dans {}", file.display())
                 })
             };
-            let mut last = Err("yt-dlp n'a produit aucun fichier.".to_string());
+            // Un fichier raté ne doit pas faire perdre les suivants.
+            let (mut last, mut failed) = (None, None);
             for file in &files {
-                last = finish(file);
-                if last.is_err() {
-                    break;
+                match finish(file) {
+                    Ok(f) => last = Some(f),
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        if is_cancelled() {
+                            break;
+                        }
+                    }
                 }
             }
-            last
+            match failed {
+                Some(e) => Err(e),
+                None => last.ok_or_else(|| "yt-dlp n'a produit aucun fichier.".to_string()),
+            }
         };
 
         if keep_work { work.keep() } else { drop(work) }
@@ -1232,6 +1283,9 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
 
 /// Tue un processus et ses enfants (yt-dlp lance ffmpeg).
 fn kill(pid: u32) {
+    if pid == 0 {
+        return; // déjà fini
+    }
     let _ = command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
 }
 
@@ -1265,6 +1319,10 @@ async fn pick_folder(start: Option<String>) -> Option<String> {
 
 #[tauri::command]
 fn open_path(path: String, select: bool) -> Result<(), String> {
+    // L'explorateur ouvrirait Documents sans rien dire.
+    if !Path::new(&path).exists() {
+        return Err(format!("Introuvable, déplacé ou supprimé : {path}"));
+    }
     let mut c = Command::new("explorer");
     #[cfg(windows)]
     {
@@ -1352,6 +1410,7 @@ fn main() {
             let _ = std::fs::remove_dir_all(temp_root());
             let _ = std::fs::remove_dir_all(data_dir().join("update"));
             clean_work_dirs();
+            clean_old_tools();
             Ok(())
         })
         .manage(Downloads::default())
@@ -1403,6 +1462,15 @@ mod tests {
     }
 
     #[test]
+    fn the_useful_error_is_shown() {
+        let r = |l: &[&str]| reason(&l.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(r(&["ERROR: Video unavailable", "autre"]).as_deref(), Some("Video unavailable"));
+        assert_eq!(r(&["Traceback", "MemoryError", "[PYI-12:ERROR] Failed to execute script"]).as_deref(), Some("MemoryError"));
+        assert_eq!(r(&["[PYI-12:ERROR] Failed to extract"]).as_deref(), Some("[PYI-12:ERROR] Failed to extract"));
+        assert_eq!(r(&["", " "]), None);
+    }
+
+    #[test]
     fn versions_are_compared() {
         assert!(at_least("2026.12.12.232845", MIN_YTDLP) && at_least("2025.11.12", MIN_YTDLP));
         assert!(!at_least("2025.10.22", MIN_YTDLP));
@@ -1446,6 +1514,35 @@ mod tests {
         assert_eq!(sanitize(&format!("{} suite du titre", "a".repeat(119))), "a".repeat(119));
         assert_eq!(sanitize(" a/b: c... "), "a_b_ c");
         assert_eq!(sanitize(" . "), "Playlist");
+        for (name, want) in [("NUL", "_NUL"), ("con", "_con"), ("Aux.", "_Aux"), ("com1.txt", "_com1.txt"), ("Concert", "Concert"), ("COM0", "COM0"), ("Comédie", "Comédie")] {
+            assert_eq!(sanitize(name), want);
+        }
+    }
+
+    #[test]
+    fn a_running_tool_can_be_replaced() {
+        let dir = std::env::temp_dir().join(format!("ydl-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, new) = (dir.join("tool.exe"), dir.join("tool.new"));
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &exe).unwrap();
+        let mut running = command(&exe).args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::write(&new, "nouveau").unwrap();
+        assert!(std::fs::rename(&new, &exe).is_err(), "Windows doit refuser le remplacement direct");
+        replace_file(&new, &exe).unwrap();
+        assert!(running.try_wait().unwrap().is_none(), "l'ancien continue");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "nouveau");
+        running.kill().unwrap();
+        running.wait().unwrap();
+        assert!(remove_dir(&dir));
+    }
+
+    #[test]
+    fn playlists_of_a_channel_are_not_videos() {
+        let e = entry_from(&serde_json::json!({"ie_key": "YoutubeTab", "id": "PL1", "url": "https://www.youtube.com/playlist?list=PL1", "thumbnails": [{"url": "https://i.ytimg.com/a.jpg"}]})).unwrap();
+        assert_eq!(e.thumbnail.as_deref(), Some("https://i.ytimg.com/a.jpg"));
+        let e = entry_from(&serde_json::json!({"ie_key": "Youtube", "id": "abc"})).unwrap();
+        assert_eq!((e.url.as_str(), e.thumbnail.as_deref()), ("https://www.youtube.com/watch?v=abc", Some("https://i.ytimg.com/vi/abc/mqdefault.jpg")));
     }
 
     #[test]
