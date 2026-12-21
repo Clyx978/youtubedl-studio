@@ -93,6 +93,10 @@ kbd {
 .btn.primary:hover:not(:disabled) { box-shadow: 0 8px 28px rgba(140, 60, 255, 0.4); filter: brightness(1.08); }
 .btn.big { width: 100%; padding: 14px; font-size: 15px; border-radius: 13px; margin-top: 4px; }
 .btn.big svg { width: 20px; height: 20px; stroke-width: 2.4; }
+.credit { text-align: center; font-size: 11.5px; color: var(--dim); }
+#opt-lang { outline: none; }
+#opt-lang option { background: var(--panel-solid); }
+.tools .btn, .tools .pill { white-space: nowrap; }
 .size-line { text-align: center; font-size: 13px; color: var(--muted); margin-top: 4px; }
 .size-line b { color: #fff; }
 .btn .spinner { display: none; }
@@ -409,3 +413,6 @@ input:-webkit-autofill { -webkit-text-fill-color: var(--text); caret-color: var(
 .err-icon { color: var(--err); width: 30px !important; height: 30px !important; stroke: currentColor !important; }
 .empty-art .err-icon path { fill: none; stroke: currentColor; }
 .job .err .btn { margin-top: 7px; }
+
+/* Petite fenêtre : place au menu des langues et aux boutons. */
+@media (max-width: 1140px) { #pill-ffmpeg, #pill-js { display: none; } }

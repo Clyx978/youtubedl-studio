@@ -24,10 +24,10 @@ const ICON = {
 // Réglages persistants
 // ---------------------------------------------------------------------------
 const DEFAULTS = {
-  mode: "video", quality: "best", container: "mp4", compat: true,
+  lang: "", mode: "video", quality: "best", container: "mp4", compat: true,
   audioFormat: "mp3", audioQuality: "0", dest: "",
   embedThumbnail: true, embedMetadata: true, embedChapters: true,
-  subtitles: false, subLangs: "fr,en", sponsorblock: false, keepMtime: false,
+  subtitles: false, subLangs: "", sponsorblock: false, keepMtime: false,
   template: "title", cookiesBrowser: "auto", settingsVersion: 2, rateLimit: "", fragments: 4, parallel: 2,
   plSubfolder: true, plNumber: true,
 };
@@ -35,6 +35,10 @@ const stored = safeParse(localStorage.getItem("ytdl-settings"));
 // Avant la 1.2.0, la session était à choisir à la main : passe en automatique.
 if (!stored.settingsVersion) delete stored.cookiesBrowser;
 const settings = Object.assign({}, DEFAULTS, stored);
+lang = LANGS.includes(settings.lang) ? settings.lang : systemLang();
+const defaultSubs = () => ({ en: "en", pt: "pt,pt-BR,en" }[lang] || `${lang},en`);
+settings.subLangs ||= defaultSubs();
+collectStatic(); translateStatic();
 function save() { localStorage.setItem("ytdl-settings", JSON.stringify(settings)); }
 function safeParse(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
 
@@ -46,6 +50,7 @@ let selected = new Set(); // index sélectionnés (playlist)
 let filter = "";
 let known = new Map();    // playlist : vidéos analysées pour estimer la taille
 let sampling = false;
+let lastError = null;     // erreur affichée dans l'aperçu
 const jobs = new Map();   // id -> job
 let lastClip = "";
 
@@ -61,10 +66,11 @@ function fmtDur(sec) {
 }
 function fmtBytes(b) {
   if (b == null || isNaN(b)) return "";
-  const u = ["o", "Ko", "Mo", "Go", "To"]; let i = 0;
+  const u = lang === "fr" ? ["o", "Ko", "Mo", "Go", "To"] : ["B", "KB", "MB", "GB", "TB"]; let i = 0;
   while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
-  return `${b.toFixed(b >= 100 || i === 0 ? 0 : 1)} ${u[i]}`;
+  return `${decimal(b, b >= 100 || i === 0 ? 0 : 1)} ${u[i]}`;
 }
+const decimal = (n, digits) => (lang === "en" ? n.toFixed(digits) : n.toFixed(digits).replace(".", ","));
 const fmtSpeed = (b) => (b ? `${fmtBytes(b)}/s` : "");
 function fmtEta(s) { if (s == null) return ""; return s < 60 ? `${Math.round(s)} s` : fmtDur(s); }
 const isUrl = (s) => /^https?:\/\/\S+$/i.test((s || "").trim());
@@ -88,12 +94,11 @@ function toast(msg, kind = "") {
 // Premier lancement : téléchargement des composants
 // ---------------------------------------------------------------------------
 const COMPONENTS = {
-  ytdlp: { name: "yt-dlp", desc: "Le moteur de téléchargement", size: "~25 Mo" },
-  ffmpeg: { name: "FFmpeg", desc: "Fusion audio/vidéo et conversion", size: "~120 Mo" },
-  deno: { name: "Deno", desc: "Requis par YouTube pour déchiffrer les vidéos", size: "~45 Mo" },
-  app: { name: "YoutubeDL Studio", desc: "L'app se ferme puis se rouvre toute seule", size: "~2 Mo" },
+  ytdlp: { name: "yt-dlp", desc: "Le moteur de téléchargement", size: 25 },
+  ffmpeg: { name: "FFmpeg", desc: "Fusion audio/vidéo et conversion", size: 120 },
+  deno: { name: "Deno", desc: "Requis par YouTube pour déchiffrer les vidéos", size: 45 },
+  app: { name: "YoutubeDL Studio", desc: "L'app se ferme puis se rouvre toute seule", size: 2 },
 };
-const FIRST_RUN = { title: $("#setup-title").textContent, text: $("#setup-text").textContent };
 let setupRunning = false;
 
 function showSetup(components, { title, text }) {
@@ -103,8 +108,8 @@ function showSetup(components, { title, text }) {
   ["#setup-error", "#setup-retry", "#setup-close"].forEach((s) => $(s).classList.add("hidden"));
   $("#setup-list").innerHTML = components.map((c) => `
     <div class="setup-item" id="setup-${c}">
-      <div class="row"><div><div class="name">${COMPONENTS[c].name}</div><div class="desc">${COMPONENTS[c].desc}</div></div>
-      <span class="state">En attente · ${COMPONENTS[c].size}</span></div>
+      <div class="row"><div><div class="name">${COMPONENTS[c].name}</div><div class="desc">${esc(L(COMPONENTS[c].desc))}</div></div>
+      <span class="state">${esc(L("En attente"))} · ~${COMPONENTS[c].size} ${lang === "fr" ? "Mo" : "MB"}</span></div>
       <div class="bar"><span></span></div>
     </div>`).join("");
 }
@@ -112,16 +117,23 @@ function showSetup(components, { title, text }) {
 async function runSetup(missing) {
   if (setupRunning) return;
   setupRunning = true;
-  showSetup(missing, FIRST_RUN);
+  showSetup(missing, {
+    title: L("Bienvenue dans YoutubeDL Studio"),
+    text: L("Dernière étape : l'app télécharge les composants dont elle a besoin. Ça ne se fait qu'une fois."),
+  });
+  let blocked = false;
   try {
     await invoke("install_tools", { components: missing });
     // Un antivirus peut les effacer aussitôt : ne pas les retélécharger sans fin.
     const left = (await invoke("check_tools")).missing;
-    if (left.length) throw `${left.map((c) => COMPONENTS[c].name).join(", ")} : installé, mais ne se lance pas. Un antivirus l'a peut-être bloqué : autorisez YoutubeDL Studio, puis réessayez.`;
+    if (left.length) {
+      blocked = true;
+      throw L("{0} : installé, mais ne se lance pas. Un antivirus l'a peut-être bloqué : autorisez YoutubeDL Studio, puis réessayez.", left.map((c) => COMPONENTS[c].name).join(", "));
+    }
     $("#setup").classList.add("hidden");
-    toast("Tout est prêt ! Collez un lien pour commencer.", "ok");
+    toast(L("Tout est prêt ! Collez un lien pour commencer."), "ok");
   } catch (err) {
-    $("#setup-error").textContent = /antivirus/.test(err) ? err : `${err}\n\nVérifiez votre connexion internet puis réessayez.`;
+    $("#setup-error").textContent = blocked ? err : `${Lmsg(err)}\n\n${L("Vérifiez votre connexion internet puis réessayez.")}`;
     $("#setup-error").classList.remove("hidden");
     $("#setup-retry").classList.remove("hidden");
   }
@@ -140,11 +152,11 @@ listen("setup-progress", (ev) => {
     bar.style.width = `${pct}%`;
     st.textContent = p.total ? `${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}` : fmtBytes(p.downloaded);
   } else if (p.status === "extracting") {
-    st.textContent = "Extraction…";
+    st.textContent = L("Extraction…");
   } else if (p.status === "done") {
-    bar.style.width = "100%"; st.textContent = "Installé ✓";
+    bar.style.width = "100%"; st.textContent = L("Installé ✓");
   } else if (p.status === "error") {
-    st.textContent = "Échec";
+    st.textContent = L("Échec");
   }
 });
 
@@ -158,22 +170,22 @@ async function refreshTools() {
   renderSession(t.browsers || []);
   if (t.missing && t.missing.length && !setupRunning && $("#setup").classList.contains("hidden")) runSetup(t.missing);
   const set = (id, ok, txt) => { const p = $(id); p.className = `pill ${ok ? "ok" : "bad"}`; p.innerHTML = `<i></i>${esc(txt)}`; };
-  set("#pill-ytdlp", !!t.ytdlp, t.ytdlp ? `yt-dlp ${t.ytdlp}` : "yt-dlp introuvable");
-  set("#pill-ffmpeg", !!t.ffmpeg, t.ffmpeg ? `ffmpeg ${t.ffmpeg.replace(/-.*$/, "")}` : "ffmpeg introuvable");
-  set("#pill-js", !!t.jsRuntime, t.jsRuntime ? `JS : ${t.jsRuntime}` : "Pas de runtime JS");
-  $("#pill-js").title = "Runtime JavaScript utilisé par yt-dlp pour YouTube";
+  set("#pill-ytdlp", !!t.ytdlp, t.ytdlp ? `yt-dlp ${t.ytdlp}` : L("{0} introuvable", "yt-dlp"));
+  set("#pill-ffmpeg", !!t.ffmpeg, t.ffmpeg ? `ffmpeg ${t.ffmpeg.replace(/-.*$/, "")}` : L("{0} introuvable", "ffmpeg"));
+  set("#pill-js", !!t.jsRuntime, t.jsRuntime ? `JS${lang === "fr" ? " " : ""}: ${t.jsRuntime}` : L("Pas de runtime JS"));
+  $("#pill-js").title = L("Runtime JavaScript utilisé par yt-dlp pour YouTube");
   if (t.app) $("#app-version").textContent = ` · v${t.app}`;
-  if (t.app) $("#btn-update").title = `YoutubeDL Studio ${t.app} — mettre à jour l'app, yt-dlp, FFmpeg et Deno`;
+  if (t.app) $("#btn-update").title = `YoutubeDL Studio ${t.app} — ${L("Mettre à jour yt-dlp, FFmpeg, Deno et l'app")}`;
   if (!settings.dest) { settings.dest = t.defaultDir; save(); renderDest(); }
 }
 
 $("#btn-update").addEventListener("click", async (e) => {
   // Un outil en cours d'utilisation ne peut pas être remplacé.
   if ([...jobs.values()].some((j) => j.status === "queued" || ACTIVE.includes(j.status))) {
-    toast("Attendez la fin des téléchargements pour mettre à jour.", "err"); return;
+    toast(L("Attendez la fin des téléchargements pour mettre à jour."), "err"); return;
   }
   const b = e.currentTarget; b.disabled = true;
-  toast("Recherche des mises à jour…");
+  toast(L("Recherche des mises à jour…"));
   await updateAll();
   b.disabled = false;
 });
@@ -185,26 +197,26 @@ async function updateAll() {
   let news = false;
   await invoke("update_ytdlp").then(
     (out) => { news = !/up to date|already satisfied|à jour/i.test(out); },
-    (err) => errors.push(`yt-dlp : ${String(err).trim().slice(0, 200)}`));
+    (err) => errors.push(`yt-dlp: ${String(err).trim().slice(0, 200)}`));
   try {
     const u = await invoke("check_updates");
-    errors.push(...u.errors);
+    errors.push(...u.errors.map(Lmsg));
     if (u.components.length) {
       news = true;
-      showSetup(u.components, { title: "Mise à jour", text: u.app ? `YoutubeDL Studio ${u.app} est disponible. Vos réglages sont conservés.` : "L'app met à jour ses composants." });
+      showSetup(u.components, { title: L("Mise à jour"), text: u.app ? L("YoutubeDL Studio {0} est disponible. Vos réglages sont conservés.", u.app) : L("L'app met à jour ses composants.") });
       await invoke("install_tools", { components: u.components });
       if (u.app) return; // l'app se ferme, le Setup la rouvre
       $("#setup").classList.add("hidden");
     }
-  } catch (err) { errors.push(String(err)); }
+  } catch (err) { errors.push(Lmsg(err)); }
   setupRunning = false;
   await refreshTools();
   if (!$("#setup").classList.contains("hidden")) {
     $("#setup-error").textContent = errors.join("\n");
     $("#setup-error").classList.remove("hidden");
     $("#setup-close").classList.remove("hidden");
-  } else if (errors.length) toast(`Mise à jour incomplète : ${errors.join(" · ").slice(0, 250)}`, "err");
-  else toast(news ? "Mise à jour terminée." : "Tout est déjà à jour.", "ok");
+  } else if (errors.length) toast(L("Mise à jour incomplète : {0}", errors.join(" · ").slice(0, 250)), "err");
+  else toast(news ? L("Mise à jour terminée.") : L("Tout est déjà à jour."), "ok");
 }
 $("#setup-close").addEventListener("click", () => { $("#setup").classList.add("hidden"); refreshTools(); });
 
@@ -217,12 +229,12 @@ let analysis = 0; // numéro de la dernière analyse : une réponse plus ancienn
 async function analyze() {
   const url = urlInput.value.trim();
   if (!url) { urlInput.focus(); return; }
-  if (!isUrl(url)) { toast("Ce n'est pas un lien valide (il doit commencer par http).", "err"); return; }
+  if (!isUrl(url)) { toast(L("Ce n'est pas un lien valide (il doit commencer par http)."), "err"); return; }
   const btn = $("#btn-analyze");
   const run = ++analysis;
   btn.classList.add("loading"); btn.disabled = true;
   hideClip();
-  info = null; known = new Map(); sampling = false; renderPreviewLoading(); updateDownloadBtn();
+  info = null; lastError = null; known = new Map(); sampling = false; renderPreviewLoading(); updateDownloadBtn();
   try {
     const found = await analyzeWithSession(url);
     if (run !== analysis) return;
@@ -272,7 +284,7 @@ function updateSize() {
   $$(".size-now").forEach((el) => { el.textContent = bytes ? `≈ ${fmtBytes(bytes)}` : ""; });
   $$(".tag.size-now").forEach((el) => el.classList.toggle("hidden", !bytes));
   $("#size-line").classList.toggle("hidden", !bytes);
-  $("#size-note").textContent = sampling ? " · calcul plus précis en cours…" : "";
+  $("#size-note").textContent = sampling ? ` · ${L("calcul plus précis en cours…")}` : "";
 }
 
 $("#btn-analyze").addEventListener("click", analyze);
@@ -289,7 +301,7 @@ async function pasteFromClipboard() {
   try { text = (await invoke("read_clipboard")) || ""; } catch { /* rien */ }
   if (!text) { try { text = await navigator.clipboard.readText(); } catch { /* rien */ } }
   text = text.trim();
-  if (!text) { toast("Le presse-papiers est vide."); return; }
+  if (!text) { toast(L("Le presse-papiers est vide.")); return; }
   urlInput.value = text;
   hideClip();
   if (isUrl(text)) analyze();
@@ -354,19 +366,19 @@ const COOKIES_UNREADABLE = /DPAPI|cookies? database|failed to decrypt|unsupporte
 // Traduit les erreurs fréquentes de yt-dlp. `login` : la connexion peut aider.
 function explain(msg) {
   const m = String(msg || "");
-  if (/SESSION_REQUISE/.test(m)) return { text: "Votre session YouTube n'est plus active. Reconnectez-vous pour continuer.", login: true };
+  if (/SESSION_REQUISE/.test(m)) return { text: L("Votre session YouTube n'est plus active. Reconnectez-vous pour continuer."), login: true };
   if (/not a bot/i.test(m)) {
     return settings.cookiesBrowser && !(settings.cookiesBrowser === "auto" && !loggedIn)
-      ? { text: "YouTube bloque encore votre connexion internet malgré la session choisie. Reconnectez-vous, coupez votre VPN si vous en avez un, ou réessayez plus tard.", login: true }
-      : { text: "YouTube demande de se connecter pour vérifier que vous n'êtes pas un robot, et l'app n'a pas trouvé de navigateur connecté à YouTube qui fonctionne. Connectez-vous, puis l'app réessaiera toute seule. Couper un VPN ou attendre quelques heures peut aussi suffire.", login: true };
+      ? { text: L("YouTube bloque encore votre connexion internet malgré la session choisie. Reconnectez-vous, coupez votre VPN si vous en avez un, ou réessayez plus tard."), login: true }
+      : { text: L("YouTube demande de se connecter pour vérifier que vous n'êtes pas un robot, et l'app n'a pas trouvé de navigateur connecté à YouTube qui fonctionne. Connectez-vous, puis l'app réessaiera toute seule. Couper un VPN ou attendre quelques heures peut aussi suffire."), login: true };
   }
-  if (COOKIES_UNREADABLE.test(m)) return { text: "Windows empêche de lire la session de ce navigateur. Connectez-vous plutôt directement dans l'app.", login: true };
-  if (/confirm your age|age.restricted/i.test(m)) return { text: "Cette vidéo a une limite d'âge : YouTube demande un compte connecté.", login: true };
-  if (/private video|video is private/i.test(m)) return { text: "Cette vidéo est privée : il faut un compte qui y a accès.", login: true };
-  if (/getaddrinfo failed|failed to resolve|network is unreachable/i.test(m)) return { text: "Pas de connexion internet. Vérifiez-la, puis réessayez.", login: false };
-  if (/no space left/i.test(m)) return { text: "Le disque est plein. Libérez de la place, puis réessayez.", login: false };
-  if (/HTTP Error 403/i.test(m)) return { text: "YouTube a refusé le téléchargement. Cliquez sur « Mettre à jour » en haut, puis réessayez.", login: false };
-  return { text: m, login: false };
+  if (COOKIES_UNREADABLE.test(m)) return { text: L("Windows empêche de lire la session de ce navigateur. Connectez-vous plutôt directement dans l'app."), login: true };
+  if (/confirm your age|age.restricted/i.test(m)) return { text: L("Cette vidéo a une limite d'âge : YouTube demande un compte connecté."), login: true };
+  if (/private video|video is private/i.test(m)) return { text: L("Cette vidéo est privée : il faut un compte qui y a accès."), login: true };
+  if (/getaddrinfo failed|failed to resolve|network is unreachable/i.test(m)) return { text: L("Pas de connexion internet. Vérifiez-la, puis réessayez."), login: false };
+  if (/no space left/i.test(m)) return { text: L("Le disque est plein. Libérez de la place, puis réessayez."), login: false };
+  if (/HTTP Error 403/i.test(m)) return { text: L("YouTube a refusé le téléchargement. Cliquez sur « Mettre à jour » en haut, puis réessayez."), login: false };
+  return { text: Lmsg(m), login: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -404,13 +416,13 @@ async function analyzeWithSession(url) {
 function renderSession(browsers) {
   if (browsers) renderSession.list = browsers;
   const list = renderSession.list || [];
-  const opts = [["auto", "Automatique (conseillé)"], ["", "Aucune"], ["app", loggedIn ? "Compte connecté dans l'app" : "Compte de l'app (à connecter)"],
-    ...list.map((b) => [b, (BROWSERS[b] || b) + (CHROMIUM.includes(b) ? " (souvent bloqué par Windows)" : "")])];
+  const opts = [["auto", L("Automatique (conseillé)")], ["", L("Aucune")], ["app", loggedIn ? L("Compte connecté dans l'app") : L("Compte de l'app (à connecter)")],
+    ...list.map((b) => [b, (BROWSERS[b] || b) + (CHROMIUM.includes(b) ? ` ${L("(souvent bloqué par Windows)")}` : "")])];
   if (renderSession.list && !opts.some(([v]) => v === settings.cookiesBrowser)) { settings.cookiesBrowser = "auto"; save(); }
   const sel = $("#opt-cookies");
   sel.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
   sel.value = settings.cookiesBrowser;
-  $("#btn-account").textContent = loggedIn ? "YouTube : se déconnecter" : "Se connecter à YouTube";
+  $("#btn-account").textContent = loggedIn ? L("YouTube : se déconnecter") : L("Se connecter à YouTube");
 }
 
 async function refreshAccount() {
@@ -423,24 +435,24 @@ $("#login-cancel").addEventListener("click", () => $("#login-modal").classList.a
 $("#login-go").addEventListener("click", async () => {
   $("#login-modal").classList.add("hidden");
   let ok = false;
-  try { ok = await invoke("youtube_login"); } catch (err) { toast(String(err), "err"); return; }
+  try { ok = await invoke("youtube_login"); } catch (err) { toast(Lmsg(err), "err"); return; }
   if (ok) {
     lastGood = "app";
     if (settings.cookiesBrowser !== "app") { settings.cookiesBrowser = "auto"; save(); }
   }
   await refreshAccount();
-  if (!ok) { toast("Connexion annulée."); return; }
-  toast("Connecté à YouTube.", "ok");
+  if (!ok) { toast(L("Connexion annulée.")); return; }
+  toast(L("Connecté à YouTube."), "ok");
   for (const j of jobs.values()) if (j.status === "error" && explain(j.message).login) retryJob(j);
   pump();
   if (!info && isUrl(urlInput.value)) analyze();
 });
 $("#btn-account").addEventListener("click", async () => {
   if (!loggedIn) { askLogin(); return; }
-  try { await invoke("youtube_logout"); } catch (err) { toast(String(err), "err"); return; }
+  try { await invoke("youtube_logout"); } catch (err) { toast(Lmsg(err), "err"); return; }
   if (settings.cookiesBrowser === "app") { settings.cookiesBrowser = "auto"; save(); }
   await refreshAccount();
-  toast("Déconnecté de YouTube.");
+  toast(L("Déconnecté de YouTube."));
 });
 document.addEventListener("click", (e) => { if (e.target.closest("[data-login]")) askLogin(); });
 
@@ -450,14 +462,15 @@ function retryJob(j) {
 }
 
 function renderPreviewError(msg) {
+  lastError = msg;
   const ex = explain(msg);
   preview.className = "preview";
   preview.innerHTML = `
     <div class="empty-state">
       <div class="empty-art" style="background:rgba(248,113,113,.1)"><svg class="err-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h0"/></svg></div>
-      <p><b>Impossible d'analyser ce lien</b></p>
+      <p><b>${esc(L("Impossible d'analyser ce lien"))}</b></p>
       <p class="muted" style="max-width:460px;user-select:text">${esc(ex.text)}</p>
-      ${ex.login ? `<div class="login-actions"><button class="btn primary small" data-login>Se connecter à YouTube</button></div>` : ""}
+      ${ex.login ? `<div class="login-actions"><button class="btn primary small" data-login>${esc(L("Se connecter à YouTube"))}</button></div>` : ""}
     </div>`;
 }
 
@@ -467,7 +480,7 @@ function renderPreview() {
   if (info.kind === "video") {
     const top = info.heights[0];
     const tags = [];
-    if (top) tags.push(`<span class="tag hl">Jusqu'à ${top >= 2160 ? "4K" : top + "p"}</span>`);
+    if (top) tags.push(`<span class="tag hl">${esc(L("Jusqu'à {0}", top >= 2160 ? "4K" : top + "p"))}</span>`);
     tags.push(`<span class="tag size-now hidden"></span>`);
     preview.innerHTML = `
       <div class="video-card">
@@ -475,7 +488,7 @@ function renderPreview() {
           ${info.duration ? `<span class="dur">${fmtDur(info.duration)}</span>` : ""}
         </div>
         <div class="vinfo">
-          <h3 title="${esc(info.title)}">${esc(info.title)}</h3>
+          <h3 title="${esc(Lmsg(info.title))}">${esc(Lmsg(info.title))}</h3>
           <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}${info.duration ? `<span>${fmtDur(info.duration)}</span>` : ""}</div>
           <div class="tags">${tags.join("")}</div>
         </div>
@@ -485,23 +498,23 @@ function renderPreview() {
     preview.innerHTML = `
       <div class="playlist">
         <div class="pl-head">
-          <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')"><div class="badge">${info.entries.length}<br><small>vidéos</small></div></div>
+          <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')"><div class="badge">${info.entries.length}<br><small>${L("vidéos")}</small></div></div>
           <div class="vinfo">
-            <h3 title="${esc(info.title)}">${esc(info.title)}</h3>
-            <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span>${info.entries.length} vidéos</span>${total ? `<span>${fmtDur(total)} au total</span>` : ""}<span class="size-now"></span></div>
+            <h3 title="${esc(Lmsg(info.title))}">${esc(Lmsg(info.title))}</h3>
+            <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span>${L("{0} vidéos", info.entries.length)}</span>${total ? `<span>${L("{0} au total", fmtDur(total))}</span>` : ""}<span class="size-now"></span></div>
           </div>
         </div>
         <div class="pl-tools">
           <span class="sel-count" id="sel-count"></span>
-          <input type="search" id="pl-filter" placeholder="Filtrer…" />
-          <button class="btn ghost small" id="sel-all">Tout</button>
-          <button class="btn ghost small" id="sel-none">Aucun</button>
-          <button class="btn ghost small" id="sel-invert">Inverser</button>
+          <input type="search" id="pl-filter" placeholder="${esc(L("Filtrer…"))}" value="${esc(filter)}" />
+          <button class="btn ghost small" id="sel-all">${L("Tout")}</button>
+          <button class="btn ghost small" id="sel-none">${L("Aucun")}</button>
+          <button class="btn ghost small" id="sel-invert">${L("Inverser")}</button>
         </div>
         <div class="pl-list" id="pl-list"></div>
         <div class="pl-opts">
-          <label class="toggle"><input type="checkbox" id="pl-sub" ${settings.plSubfolder ? "checked" : ""}/><span class="track"><span class="knob"></span></span><span>Dossier dédié<small>Au nom de la playlist</small></span></label>
-          <label class="toggle"><input type="checkbox" id="pl-num" ${settings.plNumber ? "checked" : ""}/><span class="track"><span class="knob"></span></span><span>Numéroter<small>001 - Titre…</small></span></label>
+          <label class="toggle"><input type="checkbox" id="pl-sub" ${settings.plSubfolder ? "checked" : ""}/><span class="track"><span class="knob"></span></span><span>${L("Dossier dédié")}<small>${L("Au nom de la playlist")}</small></span></label>
+          <label class="toggle"><input type="checkbox" id="pl-num" ${settings.plNumber ? "checked" : ""}/><span class="track"><span class="knob"></span></span><span>${L("Numéroter")}<small>${L("001 - Titre…")}</small></span></label>
         </div>
       </div>`;
     renderPlaylistItems();
@@ -527,12 +540,12 @@ function renderPlaylistItems() {
         <input type="checkbox" class="check" ${on ? "checked" : ""} tabindex="-1"/>
         <span class="idx">${i + 1}</span>
         <span class="mini" style="background-image:url('${thumb(e.thumbnail)}')"></span>
-        <span class="t" title="${esc(e.title)}">${esc(e.title)}</span>
+        <span class="t" title="${esc(Lmsg(e.title))}">${esc(Lmsg(e.title))}</span>
         <span class="d">${fmtDur(e.duration)}</span>
       </div>`);
   });
-  list.innerHTML = html.join("") || `<p class="muted" style="padding:14px;text-align:center">Aucun résultat</p>`;
-  $("#sel-count").textContent = `${selected.size} / ${info.entries.length} sélectionnées`;
+  list.innerHTML = html.join("") || `<p class="muted" style="padding:14px;text-align:center">${L("Aucun résultat")}</p>`;
+  $("#sel-count").textContent = L("{0} / {1} sélectionnées", selected.size, info.entries.length);
   updateDownloadBtn();
 }
 
@@ -583,7 +596,7 @@ function updateAvailability() {
     const v = b.dataset.v;
     const na = hs && hs.length && v !== "best" && !hs.some((h) => h >= +v * 0.9);
     b.classList.toggle("na", !!na);
-    b.title = na ? "Pas disponible pour cette vidéo : la meilleure qualité inférieure sera prise" : "";
+    b.title = na ? L("Pas disponible pour cette vidéo : la meilleure qualité inférieure sera prise") : "";
   });
   // Débit inutile en sans-perte
   const lossless = ["flac", "wav"].includes(settings.audioFormat);
@@ -615,28 +628,30 @@ $("#btn-open-dest").addEventListener("click", () => settings.dest && invoke("ope
 function updateDownloadBtn() {
   updateSize();
   const btn = $("#btn-download"), lbl = $("#download-label");
-  if (!info) { btn.disabled = true; lbl.textContent = "Télécharger"; return; }
-  const what = settings.mode === "audio" ? "l'audio" : "la vidéo";
+  if (!info) { btn.disabled = true; lbl.textContent = L("Télécharger"); return; }
+  const audio = settings.mode === "audio";
   if (info.kind === "video") {
     btn.disabled = false;
     // Rappelle l'extrait, réglé dans une section qui peut être repliée.
     const a = $("#opt-start").value.trim(), b = $("#opt-end").value.trim();
-    lbl.textContent = a || b ? `Télécharger l'extrait ${a || "0:00"} → ${b || "fin"}` : `Télécharger ${what}`;
+    lbl.textContent = a || b ? L("Télécharger l'extrait {0} → {1}", a || "0:00", b || L("fin")) : audio ? L("Télécharger l'audio") : L("Télécharger la vidéo");
     return;
   }
   const n = selected.size;
   btn.disabled = n === 0;
-  lbl.textContent = n ? `Télécharger ${n} ${settings.mode === "audio" ? "piste" : "vidéo"}${n > 1 ? "s" : ""}` : "Sélectionnez au moins une vidéo";
+  lbl.textContent = !n ? L("Sélectionnez au moins une vidéo")
+    : n === 1 ? (audio ? L("Télécharger 1 piste") : L("Télécharger 1 vidéo"))
+      : audio ? L("Télécharger {0} pistes", n) : L("Télécharger {0} vidéos", n);
 }
 
-function describe() {
-  if (settings.mode === "audio") {
-    const f = settings.audioFormat === "best" ? "Audio original" : settings.audioFormat.toUpperCase();
-    const q = ["flac", "wav"].includes(settings.audioFormat) ? "" : settings.audioQuality === "0" ? " · meilleure qualité" : ` · ${settings.audioQuality} kb/s`;
+function describe(o) {
+  if (o.mode === "audio") {
+    const f = o.audioFormat === "best" ? L("Audio original") : o.audioFormat.toUpperCase();
+    const q = ["flac", "wav"].includes(o.audioFormat) ? "" : o.audioQuality === "0" ? ` · ${L("meilleure qualité")}` : ` · ${o.audioQuality} kb/s`;
     return f + q;
   }
-  const q = settings.quality === "best" ? "Meilleure qualité" : settings.quality === "2160" ? "4K" : settings.quality + "p";
-  return `${settings.container.toUpperCase()} · ${q}`;
+  const q = o.quality === "best" ? L("Meilleure qualité") : o.quality === "2160" ? "4K" : o.quality + "p";
+  return `${o.container.toUpperCase()} · ${q}`;
 }
 
 function baseRequest() {
@@ -644,7 +659,7 @@ function baseRequest() {
     dest: settings.dest, mode: settings.mode, quality: settings.quality, container: settings.container,
     compat: settings.compat, audioFormat: settings.audioFormat, audioQuality: settings.audioQuality,
     template: settings.template, embedThumbnail: settings.embedThumbnail, embedMetadata: settings.embedMetadata,
-    embedChapters: settings.embedChapters, subtitles: settings.subtitles, subLangs: settings.subLangs,
+    embedChapters: settings.embedChapters, subtitles: settings.subtitles, subLangs: settings.subLangs.trim() || defaultSubs(),
     sponsorblock: settings.sponsorblock, cookiesBrowser: settings.cookiesBrowser, rateLimit: settings.rateLimit,
     fragments: +settings.fragments || 1, keepMtime: settings.keepMtime,
     sectionStart: "", sectionEnd: "", subfolder: null, index: null,
@@ -659,20 +674,19 @@ function parseTime(s) {
 }
 function sectionProblem(start, end, duration) {
   const a = start ? parseTime(start) : 0, b = end ? parseTime(end) : null;
-  if (a === null || (end && b === null)) return "Extrait : écrivez les temps comme 1:30 ou 1:02:03.";
-  if (b !== null && b <= a) return "Extrait : la fin doit être après le début.";
-  if (duration && a >= duration) return `Extrait : la vidéo ne dure que ${fmtDur(duration)}.`;
+  if (a === null || (end && b === null)) return L("Extrait : écrivez les temps comme 1:30 ou 1:02:03.");
+  if (b !== null && b <= a) return L("Extrait : la fin doit être après le début.");
+  if (duration && a >= duration) return L("Extrait : la vidéo ne dure que {0}.", fmtDur(duration));
   return "";
 }
 
 $("#btn-download").addEventListener("click", () => {
   if (!info) return;
-  if (!settings.dest) { toast("Choisissez d'abord un dossier de destination.", "err"); return; }
+  if (!settings.dest) { toast(L("Choisissez d'abord un dossier de destination."), "err"); return; }
   const start = $("#opt-start").value.trim(), end = $("#opt-end").value.trim();
   const problem = info.kind === "video" && sectionProblem(start, end, info.duration);
   if (problem) { toast(problem, "err"); return; }
   const base = baseRequest();
-  const label = describe();
   let add = [];
   if (info.kind === "video") {
     add.push({ title: info.title, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: start, sectionEnd: end } });
@@ -692,12 +706,12 @@ $("#btn-download").addEventListener("click", () => {
   const same = (q) => JSON.stringify({ ...q, id: 0, cookiesBrowser: 0 });
   const waiting = new Set([...jobs.values()].filter((j) => j.status === "queued" || ACTIVE.includes(j.status)).map((j) => same(j.req)));
   add = add.filter((a) => !waiting.has(same(a.req)));
-  if (!add.length) { toast("Déjà dans la file d'attente."); return; }
+  if (!add.length) { toast(L("Déjà dans la file d'attente.")); return; }
   add.forEach((a) => {
     const id = uid();
-    jobs.set(id, { id, title: a.title, thumb: a.thumb, label, mode: settings.mode, status: "queued", percent: 0, req: { ...a.req, id } });
+    jobs.set(id, { id, title: a.title, thumb: a.thumb, mode: settings.mode, status: "queued", percent: 0, req: { ...a.req, id } });
   });
-  toast(add.length > 1 ? `${add.length} téléchargements ajoutés à la file` : "Ajouté à la file d'attente", "ok");
+  toast(add.length > 1 ? L("{0} téléchargements ajoutés à la file", add.length) : L("Ajouté à la file d'attente"), "ok");
   renderQueue(); pump();
 });
 
@@ -764,22 +778,22 @@ function notifyDone(j) {
   const anyLeft = [...jobs.values()].some((x) => x.status === "queued" || ACTIVE.includes(x.status));
   if (!anyLeft) {
     const n = [...jobs.values()].filter((x) => x.status === "done").length;
-    toast(n > 1 ? "Tous les téléchargements sont terminés ✓" : `Terminé : ${j.title}`, "ok");
+    toast(n > 1 ? L("Tous les téléchargements sont terminés ✓") : L("Terminé : {0}", Lmsg(j.title)), "ok");
   }
 }
 
 function statusText(j) {
   switch (j.status) {
-    case "queued": return "En attente";
-    case "starting": return "Préparation…";
+    case "queued": return L("En attente");
+    case "starting": return L("Préparation…");
     case "downloading": {
       const part = j.mode === "video" && j.stream > 1 ? " (audio)" : "";
-      return j.percent != null ? `${j.percent.toFixed(1)} %${part}` : `Téléchargement${part}…`;
+      return j.percent != null ? `${decimal(j.percent, 1)}${lang === "en" ? "" : " "}%${part}` : L("Téléchargement…");
     }
-    case "processing": return j.stage || "Traitement…";
-    case "done": return "Terminé";
-    case "error": return "Erreur";
-    case "cancelled": return "Annulé";
+    case "processing": return j.stage ? Lmsg(j.stage) : L("Traitement…");
+    case "done": return L("Terminé");
+    case "error": return L("Erreur");
+    case "cancelled": return L("Annulé");
     default: return j.status;
   }
 }
@@ -789,7 +803,7 @@ function jobView(j) {
   let right = "";
   if (j.status === "downloading") {
     const size = j.total ? `${fmtBytes(j.downloaded)} / ${fmtBytes(j.total)}` : fmtBytes(j.downloaded);
-    right = [fmtSpeed(j.speed), j.eta != null ? `${fmtEta(j.eta)} restantes` : "", size].filter(Boolean).join(" · ");
+    right = [fmtSpeed(j.speed), j.eta != null ? L("{0} restantes", fmtEta(j.eta)) : "", size].filter(Boolean).join(" · ");
   } else if (j.status === "done" && j.total) right = fmtBytes(j.total);
 
   const pct = ["done", "processing"].includes(j.status) ? 100 : j.percent || 0;
@@ -799,21 +813,21 @@ function jobView(j) {
 function jobHtml(j) {
   const actions = [];
   if (j.status === "done" && j.file) {
-    actions.push(`<button class="icon-btn" data-act="play" title="Ouvrir le fichier">${ICON.play}</button>`);
-    actions.push(`<button class="icon-btn" data-act="reveal" title="Afficher dans le dossier">${ICON.folder}</button>`);
+    actions.push(`<button class="icon-btn" data-act="play" title="${L("Ouvrir le fichier")}">${ICON.play}</button>`);
+    actions.push(`<button class="icon-btn" data-act="reveal" title="${L("Afficher dans le dossier")}">${ICON.folder}</button>`);
   }
-  if (j.status === "error" || j.status === "cancelled") actions.push(`<button class="icon-btn" data-act="retry" title="Réessayer">${ICON.retry}</button>`);
-  if (j.status === "queued" || ACTIVE.includes(j.status)) actions.push(`<button class="icon-btn danger" data-act="cancel" title="Annuler">${ICON.x}</button>`);
-  else actions.push(`<button class="icon-btn danger" data-act="remove" title="Retirer de la liste">${ICON.trash}</button>`);
+  if (j.status === "error" || j.status === "cancelled") actions.push(`<button class="icon-btn" data-act="retry" title="${L("Réessayer")}">${ICON.retry}</button>`);
+  if (j.status === "queued" || ACTIVE.includes(j.status)) actions.push(`<button class="icon-btn danger" data-act="cancel" title="${L("Annuler")}">${ICON.x}</button>`);
+  else actions.push(`<button class="icon-btn danger" data-act="remove" title="${L("Retirer de la liste")}">${ICON.trash}</button>`);
 
   const { right, pct } = jobView(j);
   return `
     <div class="jthumb" style="background-image:url('${thumb(j.thumb)}')"><span class="ico">${j.mode === "audio" ? ICON.audio : ICON.video}</span></div>
     <div class="jbody">
-      <div class="jtop"><span class="jtitle" title="${esc(j.title)}">${esc(j.title || j.req.url)}</span><span class="jactions">${actions.join("")}</span></div>
+      <div class="jtop"><span class="jtitle" title="${esc(Lmsg(j.title))}">${esc(Lmsg(j.title) || j.req.url)}</span><span class="jactions">${actions.join("")}</span></div>
       <div class="bar"><span style="width:${pct}%"></span></div>
-      <div class="jsub"><span class="st">${esc(statusText(j))}</span><span>${esc(j.label)}${j.mode === "video" && j.status === "done" && j.resolution ? ` · <b>${esc(j.resolution)}</b>` : ""}</span><span class="sp">${esc(right)}</span></div>
-      ${j.status === "error" && j.message ? `<div class="err">${esc(explain(j.message).text)}${explain(j.message).login ? `<br><button class="btn small" data-login>Se connecter à YouTube</button>` : ""}</div>` : ""}
+      <div class="jsub"><span class="st">${esc(statusText(j))}</span><span>${esc(describe(j.req))}${j.mode === "video" && j.status === "done" && j.resolution ? ` · <b>${esc(j.resolution)}</b>` : ""}</span><span class="sp">${esc(right)}</span></div>
+      ${j.status === "error" && j.message ? `<div class="err">${esc(explain(j.message).text)}${explain(j.message).login ? `<br><button class="btn small" data-login>${esc(L("Se connecter à YouTube"))}</button>` : ""}</div>` : ""}
     </div>`;
 }
 
@@ -842,7 +856,7 @@ function renderJob(j) {
 function renderQueue() {
   const list = $("#queue-list");
   if (!jobs.size) {
-    list.innerHTML = `<div class="queue-empty"><svg viewBox="0 0 64 64"><path d="M32 10v28m0 0-10-10m10 10 10-10"/><path d="M12 44v6a4 4 0 0 0 4 4h32a4 4 0 0 0 4-4v-6"/></svg><p>Vos téléchargements apparaîtront ici.</p></div>`;
+    list.innerHTML = `<div class="queue-empty"><svg viewBox="0 0 64 64"><path d="M32 10v28m0 0-10-10m10 10 10-10"/><path d="M12 44v6a4 4 0 0 0 4 4h32a4 4 0 0 0 4-4v-6"/></svg><p>${L("Vos téléchargements apparaîtront ici.")}</p></div>`;
   } else {
     $(".queue-empty", list)?.remove();
     jobs.forEach(renderJob);
@@ -855,11 +869,11 @@ function updateStats() {
   const c = (s) => all.filter((j) => (Array.isArray(s) ? s.includes(j.status) : j.status === s)).length;
   const active = c(ACTIVE), queued = c("queued"), done = c("done"), err = c("error");
   const parts = [];
-  if (active) parts.push(`${active} en cours`);
-  if (queued) parts.push(`${queued} en attente`);
-  if (done) parts.push(`${done} terminé${done > 1 ? "s" : ""}`);
-  if (err) parts.push(`${err} en erreur`);
-  $("#queue-stats").textContent = parts.join(" · ") || "Aucun téléchargement";
+  if (active) parts.push(L("{0} en cours", active));
+  if (queued) parts.push(L("{0} en attente", queued));
+  if (done) parts.push(done > 1 ? L("{0} terminés", done) : L("{0} terminé", done));
+  if (err) parts.push(L("{0} en erreur", err));
+  $("#queue-stats").textContent = parts.join(" · ") || L("Aucun téléchargement");
 
   // Progression globale quand plusieurs téléchargements
   const batch = all.filter((j) => j.status !== "cancelled");
@@ -932,7 +946,28 @@ bindInput("#opt-parallel", "parallel", true);
 setMode(settings.mode);
 renderDest();
 refreshAccount().catch(() => {});
-refreshTools().catch((e) => toast(String(e), "err"));
+refreshTools().catch((e) => toast(Lmsg(e), "err"));
+
+// Changer de langue garde l'analyse et la file d'attente.
+function setLang(code) {
+  lang = code;
+  translateStatic();
+  invoke("set_language", { lang });
+  renderSession();
+  refreshTools();
+  setMode(settings.mode);
+  if (info) renderPreview(); else if (lastError != null) renderPreviewError(lastError);
+  for (const j of jobs.values()) { const el = document.getElementById(`job-${j.id}`); if (el) el.dataset.status = ""; }
+  renderQueue(); updateDownloadBtn();
+}
+$("#opt-lang").value = lang;
+$("#opt-lang").addEventListener("change", (e) => {
+  if (settings.subLangs === defaultSubs()) settings.subLangs = "";
+  settings.lang = e.target.value; setLang(settings.lang);
+  if (!settings.subLangs) { settings.subLangs = defaultSubs(); $("#opt-sublangs").value = settings.subLangs; }
+  save();
+});
+invoke("set_language", { lang });
 urlInput.focus();
 
 // ---------------------------------------------------------------------------

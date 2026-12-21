@@ -19,6 +19,22 @@ use std::os::windows::process::CommandExt;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Langue de l'app, pour les fenêtres de Windows. Le reste est traduit dans
+/// l'interface (ui/i18n.js) : les messages renvoyés par le moteur sont en français.
+static LANG: Mutex<String> = Mutex::new(String::new());
+
+#[tauri::command]
+fn set_language(lang: String) {
+    *LANG.lock().unwrap_or_else(|e| e.into_inner()) = lang;
+}
+
+/// Choisit parmi [français, anglais, espagnol, allemand, portugais].
+fn tr(texts: [&'static str; 5]) -> &'static str {
+    let lang = LANG.lock().unwrap_or_else(|e| e.into_inner());
+    let i = ["fr", "en", "es", "de", "pt"].iter().position(|l| *l == lang.as_str());
+    texts[i.unwrap_or(0)]
+}
+
 // ---------------------------------------------------------------------------
 // Localisation des outils
 // ---------------------------------------------------------------------------
@@ -1234,7 +1250,13 @@ fn cancel_download(state: State<Downloads>, id: String) {
 
 #[tauri::command]
 async fn pick_folder(start: Option<String>) -> Option<String> {
-    let mut d = rfd::AsyncFileDialog::new().set_title("Choisir le dossier de destination");
+    let mut d = rfd::AsyncFileDialog::new().set_title(tr([
+        "Choisir le dossier de destination",
+        "Choose the destination folder",
+        "Elegir la carpeta de destino",
+        "Zielordner wählen",
+        "Escolher a pasta de destino",
+    ]));
     if let Some(s) = start.filter(|s| Path::new(s).is_dir()) {
         d = d.set_directory(s);
     }
@@ -1284,7 +1306,13 @@ fn confirm_close(app: AppHandle) {
         let answer = rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Warning)
             .set_title("YoutubeDL Studio")
-            .set_description("Des téléchargements sont en cours. Quitter quand même ? Ils seront annulés.")
+            .set_description(tr([
+                "Des téléchargements sont en cours. Quitter quand même ? Ils seront annulés.",
+                "Downloads are still running. Quit anyway? They will be canceled.",
+                "Hay descargas en curso. ¿Salir de todos modos? Se cancelarán.",
+                "Es laufen noch Downloads. Trotzdem beenden? Sie werden abgebrochen.",
+                "Há downloads em andamento. Sair mesmo assim? Eles serão cancelados.",
+            ]))
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
         if answer != rfd::MessageDialogResult::Yes {
@@ -1332,6 +1360,7 @@ fn main() {
             install_tools,
             update_ytdlp,
             check_updates,
+            set_language,
             session::session_sources,
             session::youtube_status,
             session::youtube_login,

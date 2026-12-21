@@ -1,5 +1,11 @@
 # Historique des versions
 
+## 1.5.0 — 21 décembre 2026
+
+- L'app parle français, anglais, espagnol, allemand et portugais. Elle prend la langue de Windows, et un menu en haut permet d'en changer.
+- L'installateur suit aussi la langue de Windows.
+- README traduit dans les mêmes langues.
+
 ## 1.4.0 — 21 décembre 2026
 
 - Taille totale estimée dès l'analyse, pour une vidéo comme pour une playlist. Elle suit la qualité, le format, l'extrait et les vidéos cochées.

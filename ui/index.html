@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>YoutubeDL Studio</title>
-  <link rel="stylesheet" href="style.css?v=6" />
+  <link rel="stylesheet" href="style.css?v=7" />
 </head>
 <body>
   <div class="bg-glow"></div>
@@ -23,6 +23,13 @@
       <span class="pill" id="pill-ytdlp"><i></i>yt-dlp…</span>
       <span class="pill" id="pill-ffmpeg"><i></i>ffmpeg…</span>
       <span class="pill" id="pill-js"><i></i>JS…</span>
+      <select id="opt-lang" class="btn ghost small" title="Langue">
+        <option value="fr">Français</option>
+        <option value="en">English</option>
+        <option value="es">Español</option>
+        <option value="de">Deutsch</option>
+        <option value="pt">Português</option>
+      </select>
       <button class="btn small" id="btn-account">Se connecter à YouTube</button>
       <button class="btn ghost small" id="btn-update" title="Mettre à jour yt-dlp, FFmpeg, Deno et l'app">
         <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" /></svg>
@@ -205,6 +212,7 @@
           <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14" /></svg>
           <span id="download-label">Télécharger</span>
         </button>
+        <p class="credit">Projet fait entièrement par Claude (IA d'Anthropic), guidé par les idées de Clyx978.</p>
       </div>
     </section>
 
@@ -260,7 +268,8 @@
   </div>
 
   <div class="toasts" id="toasts"></div>
-  <script src="size.js?v=1"></script>
-  <script src="app.js?v=9"></script>
+  <script src="i18n.js?v=1"></script>
+  <script src="size.js?v=2"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>

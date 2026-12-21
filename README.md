@@ -1,6 +1,10 @@
 # YoutubeDL Studio
 
+**Français** · [English](README.en.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Português](README.pt.md)
+
 Application de bureau (Rust + Tauri) pour télécharger des vidéos et de l'audio YouTube en local, avec **yt-dlp**.
+
+> **Ce projet est fait entièrement par [Claude](https://claude.com), l'IA d'Anthropic** : code, interface, tests, traductions et textes. Clyx978 ne fait que guider le projet et donner les idées.
 
 ![L'app avec une vidéo analysée et deux téléchargements en cours](captures/accueil.png)
 
@@ -24,6 +28,10 @@ Téléchargez le Setup de la dernière version dans la page **[Releases](https:/
 Internet est nécessaire, pour ce premier lancement comme pour télécharger. Le bouton **Mettre à jour** met à jour yt-dlp, FFmpeg, Deno et l'app : utilisez-le si YouTube casse quelque chose.
 
 Si un composant est supprimé, l'app le retélécharge au démarrage suivant. Pour tout effacer, désinstallez puis supprimez le dossier `%LOCALAPPDATA%\local.youtubedl.studio`.
+
+## Langues
+
+Français, anglais, espagnol, allemand et portugais. L'app prend la langue de Windows, et le menu en haut permet d'en changer.
 
 ## Mettre à jour l'app
 
@@ -64,7 +72,7 @@ Il faut Rust et tauri-cli (`cargo install tauri-cli --version "^2"`).
 cargo tauri build
 ```
 
-L'installateur est créé dans `target\release\bundle\nsis\`. Le code est dans `src\` (backend Rust : `main.rs`, `session.rs`, `trim.rs`) et `ui\` (interface HTML/CSS/JS). Tests : `cargo test` (il faut ffmpeg dans le PATH).
+L'installateur est créé dans `target\release\bundle\nsis\`. Le code est dans `src\` (backend Rust : `main.rs`, `session.rs`, `trim.rs`) et `ui\` (interface HTML/CSS/JS, traductions dans `i18n.js`). Tests : `cargo test` (il faut ffmpeg dans le PATH).
 
 ## Licence et usage
 

@@ -288,6 +288,10 @@ pub async fn youtube_logout(app: AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+fn login_title() -> &'static str {
+    crate::tr(["Connexion à YouTube", "Sign in to YouTube", "Iniciar sesión en YouTube", "Bei YouTube anmelden", "Entrar no YouTube"])
+}
+
 /// Ouvre la page de connexion Google et attend la connexion ou la fermeture.
 /// L'app ne voit jamais le mot de passe ; cette fenêtre n'a accès à aucune commande.
 #[tauri::command]
@@ -299,13 +303,13 @@ pub async fn youtube_login(app: AppHandle) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         forget(&app);
         WebviewWindowBuilder::new(&app, "login", WebviewUrl::External(LOGIN_URL.parse().unwrap()))
-            .title("Connexion à YouTube")
+            .title(login_title())
             .inner_size(540.0, 760.0)
             .center()
             .on_navigation(|u| matches!(u.scheme(), "https" | "about" | "blob" | "data"))
             .on_page_load(|w, p| {
                 // Affiche le site réel dans le titre, faute de barre d'adresse.
-                let _ = w.set_title(&format!("Connexion à YouTube — {}", p.url().host_str().unwrap_or("")));
+                let _ = w.set_title(&format!("{} — {}", login_title(), p.url().host_str().unwrap_or("")));
             })
             .build()
             .map_err(|e| e.to_string())?;
