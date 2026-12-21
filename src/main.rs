@@ -197,6 +197,7 @@ struct ToolStatus {
     ytdlp: Option<String>,
     ffmpeg: Option<String>,
     js_runtime: Option<String>,
+    app: &'static str,
     missing: Vec<String>,
     browsers: Vec<String>,
     default_dir: String,
@@ -221,7 +222,7 @@ fn tool_status() -> ToolStatus {
         .or_else(dirs::home_dir)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    ToolStatus { ytdlp, ffmpeg, js_runtime, missing, browsers: session::installed_browsers(), default_dir }
+    ToolStatus { ytdlp, ffmpeg, js_runtime, app: env!("CARGO_PKG_VERSION"), missing, browsers: session::installed_browsers(), default_dir }
 }
 
 #[tauri::command]
@@ -232,6 +233,7 @@ async fn check_tools() -> ToolStatus {
             ytdlp: None,
             ffmpeg: None,
             js_runtime: None,
+            app: env!("CARGO_PKG_VERSION"),
             missing: vec!["ytdlp".into(), "ffmpeg".into(), "deno".into()],
             browsers: vec![],
             default_dir: String::new(),
@@ -246,6 +248,9 @@ const URL_YTDLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/downlo
 const URL_FFMPEG: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 const URL_DENO: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
 
+const URL_FFMPEG_VERSION: &str = "https://www.gyan.dev/ffmpeg/builds/release-version";
+const URL_DENO_VERSION: &str = "https://dl.deno.land/release-latest.txt";
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct SetupProgress {
@@ -256,8 +261,7 @@ struct SetupProgress {
     message: Option<String>,
 }
 
-/// Télécharge `url` dans `dest` en signalant la progression.
-fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<(), String> {
+fn http_get(url: &str) -> Result<ureq::Response, String> {
     // Sans délai maximal, une connexion coupée bloquerait l'installation.
     // TLS de Windows : accepte aussi les antivirus qui inspectent les connexions.
     let tls = ureq::native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
@@ -265,12 +269,18 @@ fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<
         .tls_connector(Arc::new(tls))
         .timeout_connect(std::time::Duration::from_secs(20))
         .timeout_read(std::time::Duration::from_secs(30))
+        .https_only(true)
         .build();
-    let resp = agent
+    agent
         .get(url)
         .set("User-Agent", "YoutubeDL-Studio")
         .call()
-        .map_err(|e| format!("Téléchargement impossible ({url}) : {e}"))?;
+        .map_err(|e| format!("Téléchargement impossible ({url}) : {e}"))
+}
+
+/// Télécharge `url` dans `dest` en signalant la progression.
+fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<(), String> {
+    let resp = http_get(url)?;
     let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
     let mut reader = resp.into_reader();
     let tmp = dest.with_extension("part");
@@ -351,6 +361,7 @@ fn install_one(app: &AppHandle, component: &str) -> Result<(), String> {
             let _ = std::fs::remove_file(&zip_path);
             r?;
         }
+        "app" => update_app(app)?,
         _ => return Err(format!("Composant inconnu : {component}")),
     }
     emit("done");
@@ -374,6 +385,132 @@ async fn install_tools(app: AppHandle, components: Vec<String>) -> Result<(), St
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+// ---------------------------------------------------------------------------
+// Mises à jour
+// ---------------------------------------------------------------------------
+
+const URL_RELEASE: &str = "https://api.github.com/repos/Clyx978/youtubedl-studio/releases/latest";
+const SETUP_PREFIX: &str = "https://github.com/Clyx978/youtubedl-studio/releases/download/";
+
+/// Setup d'une version publiée sur GitHub.
+#[derive(Debug, PartialEq)]
+struct Release {
+    version: String,
+    url: String,
+    sha256: String,
+}
+
+fn release_from(v: &Value) -> Option<Release> {
+    let version = s(v, "tag_name")?.trim_start_matches('v').to_string();
+    let setup = v.get("assets")?.as_array()?.iter().find(|a| {
+        s(a, "name").is_some_and(|n| n.contains("Setup") && n.ends_with(".exe"))
+            && s(a, "browser_download_url").is_some_and(|u| u.starts_with(SETUP_PREFIX))
+    })?;
+    Some(Release {
+        version,
+        url: s(setup, "browser_download_url")?,
+        sha256: s(setup, "digest")?.strip_prefix("sha256:")?.to_lowercase(),
+    })
+}
+
+fn latest_release() -> Result<Release, String> {
+    let text = http_get(URL_RELEASE)?.into_string().map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("Réponse illisible : {e}"))?;
+    release_from(&v).ok_or_else(|| "La dernière version publiée n'a pas d'installateur.".into())
+}
+
+/// « 9.1 », « v2.9.9 » ou « n8.0.1-full_build » -> nombres comparables.
+fn numbers(version: &str) -> [u32; 3] {
+    let clean = version.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
+    let clean = clean.split(['-', '+', ' ']).next().unwrap_or("");
+    let mut parts = clean.split('.').map(|x| x.parse().unwrap_or(0));
+    [parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0)]
+}
+
+#[derive(Serialize)]
+struct Updates {
+    components: Vec<&'static str>, // à installer, l'app en dernier
+    app: Option<String>,           // nouvelle version de l'app
+    errors: Vec<String>,
+}
+
+/// Cherche ce qui a une version plus récente (yt-dlp se met à jour lui-même).
+#[tauri::command]
+async fn check_updates() -> Result<Updates, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut u = Updates { components: vec![], app: None, errors: vec![] };
+        let latest = |url: &str| -> Result<[u32; 3], String> {
+            let v = numbers(&http_get(url)?.into_string().map_err(|e| e.to_string())?);
+            if v == [0; 3] { Err(format!("Réponse illisible ({url})")) } else { Ok(v) }
+        };
+        let ffmpeg = find_tool("ffmpeg").and_then(|p| version_of(&p, &["-hide_banner", "-version"], 2));
+        match latest(URL_FFMPEG_VERSION) {
+            // Celui du PC n'est jamais modifié : l'app prend sa propre copie.
+            Ok(v) if ffmpeg.is_none_or(|f| numbers(&f) < v) => u.components.push("ffmpeg"),
+            Ok(_) => {}
+            Err(e) => u.errors.push(e),
+        }
+        // Node et un Deno installés sur le PC conviennent tant qu'ils sont assez récents.
+        let deno = tools_dir().join("deno.exe");
+        if deno.is_file() {
+            match latest(URL_DENO_VERSION) {
+                Ok(v) if version_of(&deno, &["--version"], 1).is_none_or(|d| numbers(&d) < v) => u.components.push("deno"),
+                Ok(_) => {}
+                Err(e) => u.errors.push(e),
+            }
+        }
+        match latest_release() {
+            Ok(r) if numbers(&r.version) > numbers(env!("CARGO_PKG_VERSION")) => {
+                u.components.push("app");
+                u.app = Some(r.version);
+            }
+            Ok(_) => {}
+            Err(e) => u.errors.push(e),
+        }
+        u
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Télécharge le Setup publié, le vérifie, le lance et ferme l'app. Le Setup
+/// remplace l'app sur place puis la relance.
+fn update_app(app: &AppHandle) -> Result<(), String> {
+    use sha2::Digest;
+    let release = latest_release()?;
+    // Pas dans `tmp`, vidé au prochain lancement alors que le Setup tourne encore.
+    let dir = data_dir().join("update");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let setup = dir.join("YoutubeDL-Studio-Setup.exe");
+    download(app, "app", &release.url, &setup)?;
+    let bytes = std::fs::read(&setup).map_err(|e| e.to_string())?;
+    let sum: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if sum != release.sha256 {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("L'installateur téléchargé est abîmé, réessayez.".into());
+    }
+    let state = app.state::<Downloads>();
+    {
+        let map = state.map.lock().unwrap();
+        if !map.is_empty() {
+            return Err("Attendez la fin des téléchargements pour mettre à jour l'app.".into());
+        }
+        state.closing.store(true, Ordering::Relaxed);
+    }
+    // Par l'explorateur : lancé par l'app, le Setup s'arrêterait avec elle.
+    if let Err(e) = open_path(setup.to_string_lossy().into_owned(), false) {
+        state.closing.store(false, Ordering::Relaxed);
+        return Err(e);
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        app.exit(0);
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -434,8 +571,41 @@ struct MediaInfo {
     thumbnail: Option<String>,
     url: String,
     heights: Vec<u32>,
-    filesize: Option<f64>,
+    formats: Vec<Format>,
     entries: Vec<Entry>,
+}
+
+/// Ce qu'il faut d'un format pour estimer la taille (voir ui/size.js).
+#[derive(Serialize)]
+struct Format {
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    res: Option<f64>,
+    fps: Option<f64>,
+    preference: Option<f64>,
+    size: Option<f64>,
+    tbr: Option<f64>,
+}
+
+/// Dans l'ordre de yt-dlp : du moins bon au meilleur.
+fn formats_from(v: &Value) -> Vec<Format> {
+    let list = v.get("formats").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    list.iter()
+        .map(|f| {
+            let n = |k: &str| f.get(k).and_then(Value::as_f64);
+            Format {
+                vcodec: s(f, "vcodec"),
+                acodec: s(f, "acodec"),
+                res: [n("width"), n("height")].into_iter().flatten().filter(|x| *x > 0.0).reduce(f64::min),
+                fps: n("fps"),
+                preference: n("preference"),
+                size: n("filesize").or_else(|| n("filesize_approx")),
+                tbr: n("tbr"),
+            }
+        })
+        // Les planches de vignettes n'ont ni image ni son.
+        .filter(|f| f.vcodec.as_deref() != Some("none") || f.acodec.as_deref() != Some("none"))
+        .collect()
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -525,7 +695,7 @@ async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>) -
                 thumbnail,
                 url: s(&v, "webpage_url").unwrap_or(url),
                 heights: vec![],
-                filesize: None,
+                formats: vec![],
                 entries,
             })
         } else {
@@ -553,10 +723,7 @@ async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>) -
                 thumbnail: best_thumb(&v),
                 url: s(&v, "webpage_url").unwrap_or(url),
                 heights,
-                filesize: v
-                    .get("filesize_approx")
-                    .or_else(|| v.get("filesize"))
-                    .and_then(Value::as_f64),
+                formats: formats_from(&v),
                 entries: vec![],
             })
         }
@@ -1155,6 +1322,7 @@ fn main() {
         .setup(|_| {
             session::clean_leftovers();
             let _ = std::fs::remove_dir_all(temp_root());
+            let _ = std::fs::remove_dir_all(data_dir().join("update"));
             clean_work_dirs();
             Ok(())
         })
@@ -1163,6 +1331,7 @@ fn main() {
             check_tools,
             install_tools,
             update_ytdlp,
+            check_updates,
             session::session_sources,
             session::youtube_status,
             session::youtube_login,
@@ -1210,6 +1379,30 @@ mod tests {
         assert!(!at_least("2025.10.22", MIN_YTDLP));
         assert!(at_least("v22.1.0", [22, 0, 0]) && !at_least("v20.19.5", [22, 0, 0]));
         assert!(at_least("2.10.1", [2, 3, 0]) && !at_least("inconnu", [2, 3, 0]));
+    }
+
+    #[test]
+    fn versions_from_every_source_compare() {
+        assert_eq!(numbers("9.1\n"), [9, 1, 0]);
+        assert_eq!(numbers("v2.9.9"), [2, 9, 9]);
+        assert_eq!(numbers("n8.0.1-full_build-www.gyan.dev"), [8, 0, 1]);
+        assert!(numbers("1.10.0") > numbers("1.9.3"));
+        assert_eq!(numbers("<html>"), [0; 3]);
+    }
+
+    #[test]
+    fn release_needs_our_setup_and_its_checksum() {
+        let make = |url: &str, digest: Value| {
+            serde_json::json!({"tag_name": "v1.5.0", "assets": [
+                {"name": "source.zip", "browser_download_url": format!("{SETUP_PREFIX}v1.5.0/source.zip"), "digest": "sha256:00"},
+                {"name": "YoutubeDL-Studio-Setup-1.5.0.exe", "browser_download_url": url, "digest": digest},
+            ]})
+        };
+        let good = format!("{SETUP_PREFIX}v1.5.0/YoutubeDL-Studio-Setup-1.5.0.exe");
+        let r = release_from(&make(&good, "sha256:ABcd".into())).unwrap();
+        assert_eq!(r, Release { version: "1.5.0".into(), url: good.clone(), sha256: "abcd".into() });
+        assert_eq!(release_from(&make("https://example.com/Setup.exe", "sha256:ab".into())), None);
+        assert_eq!(release_from(&make(&good, Value::Null)), None);
     }
 
     #[test]

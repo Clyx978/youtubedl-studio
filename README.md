@@ -21,13 +21,13 @@ Téléchargez le Setup de la dernière version dans la page **[Releases](https:/
   - **FFmpeg** : fusion audio/vidéo, conversion, découpage
   - **Deno** : runtime JavaScript exigé par YouTube
 
-Internet est nécessaire, pour ce premier lancement comme pour télécharger. Le bouton **Mettre à jour** met yt-dlp à jour : utilisez-le si YouTube casse quelque chose.
+Internet est nécessaire, pour ce premier lancement comme pour télécharger. Le bouton **Mettre à jour** met à jour yt-dlp, FFmpeg, Deno et l'app : utilisez-le si YouTube casse quelque chose.
 
 Si un composant est supprimé, l'app le retélécharge au démarrage suivant. Pour tout effacer, désinstallez puis supprimez le dossier `%LOCALAPPDATA%\local.youtubedl.studio`.
 
 ## Mettre à jour l'app
 
-Lancez le nouveau Setup : si l'app est déjà installée, il la remplace sur place puis la relance, sans question. Les réglages et les composants sont conservés. Terminez vos téléchargements avant : l'app est fermée pendant la mise à jour.
+Depuis la version 1.4.0, cliquez sur **Mettre à jour** : l'app télécharge la dernière version publiée ici, vérifie le fichier, l'installe et se rouvre. Avant la 1.4.0, lancez le nouveau Setup : il remplace l'app sur place puis la relance, sans question. Les réglages et les composants sont conservés. Terminez vos téléchargements avant : l'app est fermée pendant la mise à jour.
 
 ## « Connectez-vous pour confirmer que vous n'êtes pas un robot »
 
@@ -46,14 +46,14 @@ Les téléchargements sont alors liés à ce compte, que YouTube peut limiter ou
 ## Fonctions
 
 - Lien vers une vidéo, une playlist ou une chaîne. Ctrl+V n'importe où colle et analyse le lien. Un lien YouTube copié est détecté quand vous revenez dans l'app.
-- Aperçu : miniature, durée, chaîne, qualité maximale disponible.
+- Aperçu : miniature, durée, chaîne, qualité maximale disponible, et taille totale estimée selon les choix (vidéo ou playlist).
 - Playlist : liste avec cases à cocher, filtre, Tout / Aucun / Inverser, dossier dédié et numérotation (`001 - Titre`).
 - **Vidéo** : qualité de 360p à 4K, format MP4 / MKV / WEBM, mode « Compatibilité maximale » (H.264/AAC).
 - **Audio** : MP3, M4A, OPUS, FLAC, WAV ou original, débit de 128 à 320 kb/s.
 - Options avancées : miniature et métadonnées intégrées, chapitres, sous-titres (langues au choix), suppression des sponsors (SponsorBlock, sauf dans un extrait), date d'origine, modèle de nom de fichier, session YouTube (vidéos privées ou avec limite d'âge), limite de vitesse, fragments parallèles, nombre de téléchargements simultanés, extrait précis (début → fin).
 - Un fichier déjà présent n'est jamais écrasé : le nouveau s'appelle `Titre (2)`.
 - File d'attente : progression, vitesse, temps restant, annulation, réessai, ouverture du fichier ou du dossier, progression globale.
-- Bouton « Mettre à jour » pour yt-dlp (à utiliser si YouTube casse quelque chose).
+- Bouton « Mettre à jour » pour l'app, yt-dlp, FFmpeg et Deno (à utiliser si YouTube casse quelque chose).
 - Les réglages sont mémorisés.
 
 ## Recompiler

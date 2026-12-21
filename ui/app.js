@@ -44,6 +44,8 @@ function safeParse(s) { try { return JSON.parse(s) || {}; } catch { return {}; }
 let info = null;          // résultat de l'analyse
 let selected = new Set(); // index sélectionnés (playlist)
 let filter = "";
+let known = new Map();    // playlist : vidéos analysées pour estimer la taille
+let sampling = false;
 const jobs = new Map();   // id -> job
 let lastClip = "";
 
@@ -89,21 +91,28 @@ const COMPONENTS = {
   ytdlp: { name: "yt-dlp", desc: "Le moteur de téléchargement", size: "~25 Mo" },
   ffmpeg: { name: "FFmpeg", desc: "Fusion audio/vidéo et conversion", size: "~120 Mo" },
   deno: { name: "Deno", desc: "Requis par YouTube pour déchiffrer les vidéos", size: "~45 Mo" },
+  app: { name: "YoutubeDL Studio", desc: "L'app se ferme puis se rouvre toute seule", size: "~2 Mo" },
 };
+const FIRST_RUN = { title: $("#setup-title").textContent, text: $("#setup-text").textContent };
 let setupRunning = false;
 
-async function runSetup(missing) {
-  if (setupRunning) return;
-  setupRunning = true;
+function showSetup(components, { title, text }) {
+  $("#setup-title").textContent = title;
+  $("#setup-text").textContent = text;
   $("#setup").classList.remove("hidden");
-  $("#setup-error").classList.add("hidden");
-  $("#setup-retry").classList.add("hidden");
-  $("#setup-list").innerHTML = missing.map((c) => `
+  ["#setup-error", "#setup-retry", "#setup-close"].forEach((s) => $(s).classList.add("hidden"));
+  $("#setup-list").innerHTML = components.map((c) => `
     <div class="setup-item" id="setup-${c}">
       <div class="row"><div><div class="name">${COMPONENTS[c].name}</div><div class="desc">${COMPONENTS[c].desc}</div></div>
       <span class="state">En attente · ${COMPONENTS[c].size}</span></div>
       <div class="bar"><span></span></div>
     </div>`).join("");
+}
+
+async function runSetup(missing) {
+  if (setupRunning) return;
+  setupRunning = true;
+  showSetup(missing, FIRST_RUN);
   try {
     await invoke("install_tools", { components: missing });
     // Un antivirus peut les effacer aussitôt : ne pas les retélécharger sans fin.
@@ -153,20 +162,51 @@ async function refreshTools() {
   set("#pill-ffmpeg", !!t.ffmpeg, t.ffmpeg ? `ffmpeg ${t.ffmpeg.replace(/-.*$/, "")}` : "ffmpeg introuvable");
   set("#pill-js", !!t.jsRuntime, t.jsRuntime ? `JS : ${t.jsRuntime}` : "Pas de runtime JS");
   $("#pill-js").title = "Runtime JavaScript utilisé par yt-dlp pour YouTube";
+  if (t.app) $("#app-version").textContent = ` · v${t.app}`;
+  if (t.app) $("#btn-update").title = `YoutubeDL Studio ${t.app} — mettre à jour l'app, yt-dlp, FFmpeg et Deno`;
   if (!settings.dest) { settings.dest = t.defaultDir; save(); renderDest(); }
 }
 
 $("#btn-update").addEventListener("click", async (e) => {
+  // Un outil en cours d'utilisation ne peut pas être remplacé.
+  if ([...jobs.values()].some((j) => j.status === "queued" || ACTIVE.includes(j.status))) {
+    toast("Attendez la fin des téléchargements pour mettre à jour.", "err"); return;
+  }
   const b = e.currentTarget; b.disabled = true;
-  toast("Mise à jour de yt-dlp…");
-  try {
-    const out = await invoke("update_ytdlp");
-    const line = out.trim().split(/\r?\n/).filter(Boolean).pop() || "Terminé";
-    toast(/up to date|already satisfied|à jour/i.test(out) ? "yt-dlp est déjà à jour." : line, "ok");
-    refreshTools();
-  } catch (err) { toast(`Échec de la mise à jour : ${String(err).slice(0, 200)}`, "err"); }
+  toast("Recherche des mises à jour…");
+  await updateAll();
   b.disabled = false;
 });
+
+async function updateAll() {
+  if (setupRunning) return;
+  setupRunning = true;
+  const errors = [];
+  let news = false;
+  await invoke("update_ytdlp").then(
+    (out) => { news = !/up to date|already satisfied|à jour/i.test(out); },
+    (err) => errors.push(`yt-dlp : ${String(err).trim().slice(0, 200)}`));
+  try {
+    const u = await invoke("check_updates");
+    errors.push(...u.errors);
+    if (u.components.length) {
+      news = true;
+      showSetup(u.components, { title: "Mise à jour", text: u.app ? `YoutubeDL Studio ${u.app} est disponible. Vos réglages sont conservés.` : "L'app met à jour ses composants." });
+      await invoke("install_tools", { components: u.components });
+      if (u.app) return; // l'app se ferme, le Setup la rouvre
+      $("#setup").classList.add("hidden");
+    }
+  } catch (err) { errors.push(String(err)); }
+  setupRunning = false;
+  await refreshTools();
+  if (!$("#setup").classList.contains("hidden")) {
+    $("#setup-error").textContent = errors.join("\n");
+    $("#setup-error").classList.remove("hidden");
+    $("#setup-close").classList.remove("hidden");
+  } else if (errors.length) toast(`Mise à jour incomplète : ${errors.join(" · ").slice(0, 250)}`, "err");
+  else toast(news ? "Mise à jour terminée." : "Tout est déjà à jour.", "ok");
+}
+$("#setup-close").addEventListener("click", () => { $("#setup").classList.add("hidden"); refreshTools(); });
 
 // ---------------------------------------------------------------------------
 // Analyse
@@ -182,7 +222,7 @@ async function analyze() {
   const run = ++analysis;
   btn.classList.add("loading"); btn.disabled = true;
   hideClip();
-  info = null; renderPreviewLoading(); updateDownloadBtn();
+  info = null; known = new Map(); sampling = false; renderPreviewLoading(); updateDownloadBtn();
   try {
     const found = await analyzeWithSession(url);
     if (run !== analysis) return;
@@ -190,6 +230,7 @@ async function analyze() {
     selected = new Set(info.entries.map((_, i) => i));
     filter = "";
     renderPreview();
+    if (info.kind === "playlist") refineSize(run);
   } catch (err) {
     if (run === analysis) renderPreviewError(String(err));
   } finally {
@@ -197,6 +238,41 @@ async function analyze() {
     btn.classList.remove("loading"); btn.disabled = false;
     updateDownloadBtn(); updateAvailability();
   }
+}
+
+// Une playlist ne donne que les durées : analyser quelques vidéos, l'une après
+// l'autre, donne le vrai débit de cette playlist.
+async function refineSize(run) {
+  sampling = true; updateSize();
+  for (const e of sampleEntries(info.entries)) {
+    try {
+      const v = await invoke("analyze", { url: e.url, cookiesBrowser: lastGood || null });
+      if (run !== analysis) return;
+      if (v.kind === "video") known.set(e.url, v);
+    } catch { /* vidéo privée ou supprimée : l'estimation reste moins précise */ }
+    if (run !== analysis) return;
+    updateSize();
+  }
+  sampling = false; updateSize();
+}
+
+function estimateSize() {
+  if (!info) return null;
+  if (info.kind === "playlist") return playlistBytes([...selected].map((i) => info.entries[i]), known, settings);
+  const bytes = videoBytes(info, settings);
+  const a = $("#opt-start").value.trim(), b = $("#opt-end").value.trim();
+  if (!bytes || !(a || b)) return bytes;
+  if (!info.duration || sectionProblem(a, b, info.duration)) return null;
+  const end = b ? Math.min(parseTime(b), info.duration) : info.duration;
+  return bytes * (end - (a ? parseTime(a) : 0)) / info.duration;
+}
+
+function updateSize() {
+  const bytes = estimateSize();
+  $$(".size-now").forEach((el) => { el.textContent = bytes ? `≈ ${fmtBytes(bytes)}` : ""; });
+  $$(".tag.size-now").forEach((el) => el.classList.toggle("hidden", !bytes));
+  $("#size-line").classList.toggle("hidden", !bytes);
+  $("#size-note").textContent = sampling ? " · calcul plus précis en cours…" : "";
 }
 
 $("#btn-analyze").addEventListener("click", analyze);
@@ -392,7 +468,7 @@ function renderPreview() {
     const top = info.heights[0];
     const tags = [];
     if (top) tags.push(`<span class="tag hl">Jusqu'à ${top >= 2160 ? "4K" : top + "p"}</span>`);
-    if (info.filesize) tags.push(`<span class="tag">~${fmtBytes(info.filesize)}</span>`);
+    tags.push(`<span class="tag size-now hidden"></span>`);
     preview.innerHTML = `
       <div class="video-card">
         <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')">
@@ -412,7 +488,7 @@ function renderPreview() {
           <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')"><div class="badge">${info.entries.length}<br><small>vidéos</small></div></div>
           <div class="vinfo">
             <h3 title="${esc(info.title)}">${esc(info.title)}</h3>
-            <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span>${info.entries.length} vidéos</span>${total ? `<span>${fmtDur(total)} au total</span>` : ""}</div>
+            <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span>${info.entries.length} vidéos</span>${total ? `<span>${fmtDur(total)} au total</span>` : ""}<span class="size-now"></span></div>
           </div>
         </div>
         <div class="pl-tools">
@@ -477,13 +553,13 @@ function bindChips(id, key, after) {
   box.addEventListener("click", (e) => {
     const b = e.target.closest("button");
     if (!b || b.disabled) return;
-    settings[key] = b.dataset.v; save(); paint(); after && after();
+    settings[key] = b.dataset.v; save(); paint(); updateSize(); after && after();
   });
   paint();
 }
 function bindToggle(id, key, after) {
   const el = $(id); el.checked = !!settings[key];
-  el.addEventListener("change", () => { settings[key] = el.checked; save(); after && after(); });
+  el.addEventListener("change", () => { settings[key] = el.checked; save(); updateSize(); after && after(); });
 }
 function bindInput(id, key, num) {
   const el = $(id); el.value = settings[key] ?? "";
@@ -537,6 +613,7 @@ $("#btn-open-dest").addEventListener("click", () => settings.dest && invoke("ope
 // Création des téléchargements
 // ---------------------------------------------------------------------------
 function updateDownloadBtn() {
+  updateSize();
   const btn = $("#btn-download"), lbl = $("#download-label");
   if (!info) { btn.disabled = true; lbl.textContent = "Télécharger"; return; }
   const what = settings.mode === "audio" ? "l'audio" : "la vidéo";
@@ -867,7 +944,7 @@ function mockInvoke(cmd, args) {
     case "check_tools": return Promise.resolve({ ytdlp: "2026.12.12", ffmpeg: "8.1-full_build", jsRuntime: "node", missing: [], defaultDir: "C:\\Users\\vous\\Downloads" });
     case "analyze": return wait(700).then(() => (/list=/.test(args.url)
       ? { kind: "playlist", title: "Ma playlist de démo", uploader: "Une chaîne", thumbnail: "", url: args.url, heights: [], entries: Array.from({ length: 12 }, (_, i) => ({ url: "x" + i, title: `Morceau numéro ${i + 1}`, duration: 180 + i * 7, thumbnail: "" })) }
-      : { kind: "video", title: "Une vidéo de démonstration avec un titre assez long pour tester", uploader: "Une chaîne", duration: 754, thumbnail: "", url: args.url, heights: [1080, 720, 480, 360], filesize: 123456789, entries: [] }));
+      : { kind: "video", title: "Une vidéo de démonstration avec un titre assez long pour tester", uploader: "Une chaîne", duration: 754, thumbnail: "", url: args.url, heights: [1080, 720, 480, 360], formats: [{ vcodec: "none", acodec: "mp4a.40.2", size: 12e6 }, { vcodec: "avc1", acodec: "none", res: 720, fps: 30, size: 7e7 }, { vcodec: "avc1", acodec: "none", res: 1080, fps: 30, size: 15e7 }], entries: [] }));
     case "start_download": {
       const id = args.job.id; let p = 0;
       const tick = setInterval(() => {

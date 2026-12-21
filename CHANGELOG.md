@@ -1,5 +1,12 @@
 # Historique des versions
 
+## 1.4.0 — 21 décembre 2026
+
+- Taille totale estimée dès l'analyse, pour une vidéo comme pour une playlist. Elle suit la qualité, le format, l'extrait et les vidéos cochées.
+- Pour une playlist, l'estimation s'affiche tout de suite, puis se précise en analysant cinq vidéos.
+- Le bouton « Mettre à jour » met aussi à jour l'app elle-même depuis GitHub, ainsi que FFmpeg et Deno. L'app se ferme, s'installe et se rouvre toute seule.
+- Le numéro de version est écrit en haut de l'app.
+
 ## 1.3.1 — 20 décembre 2026
 
 Corrections après une deuxième relecture du code.

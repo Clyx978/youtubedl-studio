@@ -93,6 +93,8 @@ kbd {
 .btn.primary:hover:not(:disabled) { box-shadow: 0 8px 28px rgba(140, 60, 255, 0.4); filter: brightness(1.08); }
 .btn.big { width: 100%; padding: 14px; font-size: 15px; border-radius: 13px; margin-top: 4px; }
 .btn.big svg { width: 20px; height: 20px; stroke-width: 2.4; }
+.size-line { text-align: center; font-size: 13px; color: var(--muted); margin-top: 4px; }
+.size-line b { color: #fff; }
 .btn .spinner { display: none; }
 .btn.loading .spinner { display: inline-block; }
 .btn.loading .lbl { opacity: .8; }

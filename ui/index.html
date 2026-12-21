@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>YoutubeDL Studio</title>
-  <link rel="stylesheet" href="style.css?v=5" />
+  <link rel="stylesheet" href="style.css?v=6" />
 </head>
 <body>
   <div class="bg-glow"></div>
@@ -16,7 +16,7 @@
       </div>
       <div>
         <h1>YoutubeDL <span>Studio</span></h1>
-        <p>Vidéos et musique, en local, sans pub.</p>
+        <p>Vidéos et musique, en local, sans pub.<span id="app-version" style="opacity:.7"></span></p>
       </div>
     </div>
     <div class="tools">
@@ -24,7 +24,7 @@
       <span class="pill" id="pill-ffmpeg"><i></i>ffmpeg…</span>
       <span class="pill" id="pill-js"><i></i>JS…</span>
       <button class="btn small" id="btn-account">Se connecter à YouTube</button>
-      <button class="btn ghost small" id="btn-update" title="Mettre à jour yt-dlp">
+      <button class="btn ghost small" id="btn-update" title="Mettre à jour yt-dlp, FFmpeg, Deno et l'app">
         <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" /></svg>
         Mettre à jour
       </button>
@@ -200,6 +200,7 @@
           </div>
         </details>
 
+        <p class="size-line hidden" id="size-line">Taille estimée : <b class="size-now"></b><span class="muted" id="size-note"></span></p>
         <button class="btn primary big" id="btn-download" disabled>
           <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14" /></svg>
           <span id="download-label">Télécharger</span>
@@ -236,11 +237,12 @@
   <div class="setup hidden" id="setup">
     <div class="setup-card">
       <div class="logo big"><svg viewBox="0 0 24 24"><path d="M12 4v10m0 0-4-4m4 4 4-4M6 19h12" /></svg></div>
-      <h2>Bienvenue dans YoutubeDL Studio</h2>
-      <p class="muted">Dernière étape : l'app télécharge les composants dont elle a besoin. Ça ne se fait qu'une fois.</p>
+      <h2 id="setup-title">Bienvenue dans YoutubeDL Studio</h2>
+      <p class="muted" id="setup-text">Dernière étape : l'app télécharge les composants dont elle a besoin. Ça ne se fait qu'une fois.</p>
       <div class="setup-list" id="setup-list"></div>
       <div class="setup-error hidden" id="setup-error"></div>
       <button class="btn primary big hidden" id="setup-retry">Réessayer</button>
+      <button class="btn ghost hidden" id="setup-close">Plus tard</button>
     </div>
   </div>
 
@@ -258,6 +260,7 @@
   </div>
 
   <div class="toasts" id="toasts"></div>
-  <script src="app.js?v=8"></script>
+  <script src="size.js?v=1"></script>
+  <script src="app.js?v=9"></script>
 </body>
 </html>
