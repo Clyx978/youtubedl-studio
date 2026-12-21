@@ -4,7 +4,7 @@ Application de bureau (Rust + Tauri) pour télécharger des vidéos et de l'audi
 
 ## Installer
 
-Lancez **`YoutubeDL Studio - Setup x.y.z.exe`** (dossier `releases`). Rien d'autre n'est à installer à la main, et pas besoin des droits administrateur : l'app s'installe pour l'utilisateur courant.
+Téléchargez le Setup de la dernière version dans la page **[Releases](https://github.com/Clyx978/youtubedl-studio/releases/latest)**, puis lancez-le. Il n'est pas signé : si Windows affiche « Windows a protégé votre ordinateur », cliquez sur « Informations complémentaires » puis « Exécuter quand même ». Rien d'autre n'est à installer à la main, et pas besoin des droits administrateur : l'app s'installe pour l'utilisateur courant.
 
 - L'installateur ajoute l'app dans le menu Démarrer et dans « Applications installées » (désinstallation propre).
 - WebView2 est installé automatiquement s'il manque (il est déjà présent sur Windows 11).
@@ -42,7 +42,8 @@ Les téléchargements sont alors liés à ce compte, que YouTube peut limiter ou
 - Playlist : liste avec cases à cocher, filtre, Tout / Aucun / Inverser, dossier dédié et numérotation (`001 - Titre`).
 - **Vidéo** : qualité de 360p à 4K, format MP4 / MKV / WEBM, mode « Compatibilité maximale » (H.264/AAC).
 - **Audio** : MP3, M4A, OPUS, FLAC, WAV ou original, débit de 128 à 320 kb/s.
-- Options avancées : miniature et métadonnées intégrées, chapitres, sous-titres (langues au choix), suppression des sponsors (SponsorBlock), date d'origine, modèle de nom de fichier, session YouTube (vidéos privées ou avec limite d'âge), limite de vitesse, fragments parallèles, nombre de téléchargements simultanés, extrait précis (début → fin), enregistré à part : la vidéo complète déjà téléchargée n'est pas touchée.
+- Options avancées : miniature et métadonnées intégrées, chapitres, sous-titres (langues au choix), suppression des sponsors (SponsorBlock, sauf dans un extrait), date d'origine, modèle de nom de fichier, session YouTube (vidéos privées ou avec limite d'âge), limite de vitesse, fragments parallèles, nombre de téléchargements simultanés, extrait précis (début → fin).
+- Un fichier déjà présent n'est jamais écrasé : le nouveau s'appelle `Titre (2)`.
 - File d'attente : progression, vitesse, temps restant, annulation, réessai, ouverture du fichier ou du dossier, progression globale.
 - Bouton « Mettre à jour » pour yt-dlp (à utiliser si YouTube casse quelque chose).
 - Les réglages sont mémorisés.
@@ -56,3 +57,9 @@ cargo tauri build
 ```
 
 L'installateur est créé dans `target\release\bundle\nsis\`. Le code est dans `src\` (backend Rust : `main.rs`, `session.rs`, `trim.rs`) et `ui\` (interface HTML/CSS/JS). Tests : `cargo test` (il faut ffmpeg dans le PATH).
+
+## Licence et usage
+
+Code sous licence MIT (voir `LICENSE`). yt-dlp, FFmpeg et Deno sont téléchargés depuis leurs sites et gardent leurs propres licences.
+
+Ce projet n'est pas affilié à YouTube ni à Google. Ne téléchargez que ce que vous avez le droit de télécharger.

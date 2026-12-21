@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[cfg(windows)]
@@ -79,9 +80,11 @@ fn js_runtime() -> Option<(&'static str, PathBuf)> {
         .or_else(|| which("node").map(|p| ("node", p)))
 }
 
-/// Arguments communs : runtime JavaScript et emplacement de ffmpeg.
+/// Arguments communs : encodage, runtime JavaScript et emplacement de ffmpeg.
 fn common_args() -> Vec<String> {
-    let mut a = Vec::new();
+    // La configuration personnelle de yt-dlp pourrait changer le résultat ; et sans
+    // `--encoding`, yt-dlp.exe écrit les accents dans l'encodage de Windows.
+    let mut a: Vec<String> = vec!["--ignore-config".into(), "--encoding".into(), "utf-8".into()];
     if let Some((kind, path)) = js_runtime() {
         a.push("--js-runtimes".into());
         a.push(format!("{kind}:{}", path.display()));
@@ -105,6 +108,19 @@ fn ytdlp() -> Command {
     let mut c = command(ytdlp_path());
     c.args(common_args());
     c
+}
+
+/// Lignes d'un flux, même mal encodées (`BufRead::lines` s'arrête au premier
+/// octet invalide, ce qui ferait échouer yt-dlp en pleine écriture).
+fn lines(r: impl Read) -> impl Iterator<Item = String> {
+    let mut r = BufReader::new(r);
+    std::iter::from_fn(move || {
+        let mut b = Vec::new();
+        match r.read_until(b'\n', &mut b) {
+            Ok(n) if n > 0 => Some(String::from_utf8_lossy(&b).trim_end().to_string()),
+            _ => None,
+        }
+    })
 }
 
 fn first_line(bytes: &[u8]) -> String {
@@ -198,7 +214,13 @@ struct SetupProgress {
 
 /// Télécharge `url` dans `dest` en signalant la progression.
 fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<(), String> {
-    let resp = ureq::get(url)
+    // Sans délai maximal, une connexion coupée bloquerait l'installation.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(20))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .build();
+    let resp = agent
+        .get(url)
         .set("User-Agent", "YoutubeDL-Studio")
         .call()
         .map_err(|e| format!("Téléchargement impossible ({url}) : {e}"))?;
@@ -310,7 +332,7 @@ async fn install_tools(app: AppHandle, components: Vec<String>) -> Result<(), St
 #[tauri::command]
 async fn update_ytdlp() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let out = command(ytdlp_path()).arg("-U").output().map_err(|e| e.to_string())?;
+        let out = command(ytdlp_path()).args(["--ignore-config", "-U"]).output().map_err(|e| e.to_string())?;
         let mut text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -333,11 +355,9 @@ async fn update_ytdlp() -> Result<String, String> {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            if !out.status.success() {
-                return Err(text);
-            }
+            return if out.status.success() { Ok(text) } else { Err(text) };
         }
-        Ok(text)
+        if out.status.success() { Ok(text) } else { Err(text) }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -532,7 +552,6 @@ struct Progress {
     speed: Option<f64>,
     eta: Option<f64>,
     stream: u32,
-    title: Option<String>,
     stage: Option<String>,
     file: Option<String>,
     resolution: Option<String>, // réellement obtenue, ex. « 1080p60 »
@@ -545,15 +564,21 @@ struct Running {
 }
 
 #[derive(Default)]
-struct Downloads(Arc<Mutex<HashMap<String, Running>>>);
+struct Downloads {
+    map: Arc<Mutex<HashMap<String, Running>>>,
+    asking: Arc<AtomicBool>,  // question « quitter ? » affichée
+    closing: Arc<AtomicBool>, // l'app se ferme : ne plus rien lancer
+}
 
 fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c })
         .collect();
-    let t = cleaned.trim().trim_end_matches('.').trim();
-    if t.is_empty() { "Playlist".into() } else { t.chars().take(120).collect() }
+    // Windows retire l'espace ou le point final d'un nom de dossier : couper d'abord.
+    let t: String = cleaned.trim().chars().take(120).collect();
+    let t = t.trim_end_matches([' ', '.']);
+    if t.is_empty() { "Playlist".into() } else { t.into() }
 }
 
 /// Critères de choix de la vidéo. L'ordre compte : la résolution et la fluidité
@@ -576,9 +601,11 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
 
     push(&["--no-playlist", "--newline", "--progress", "--no-colors", "--no-simulate"]);
+    // Une miniature ou un sous-titre en échec ne doit pas faire perdre la vidéo.
+    push(&["--ignore-errors"]);
     push(&[
         "--progress-template",
-        "download:PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s|%(info.title)s",
+        "download:PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s",
         "--progress-template",
         "postprocess:PP|%(progress.status)s|%(progress.postprocessor)s",
         "--print",
@@ -595,16 +622,14 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         _ => "%(title)s",
     };
     let mut out = String::new();
-    if let Some(sf) = j.subfolder.as_deref().filter(|x| !x.trim().is_empty()) {
-        out.push_str(&sanitize(sf).replace('%', "%%"));
-        out.push('/');
-    }
     if let Some(i) = j.index {
         out.push_str(&format!("{i:03} - "));
     }
     out.push_str(name);
     out.push_str(".%(ext)s");
-    push(&["-P", &j.dest, "-o", &out]);
+    // Chemin relatif : yt-dlp tourne dans le dossier de travail. Il remplacerait
+    // les « ~ » et « $nom » d'un dossier donné ici.
+    push(&["-o", &out]);
 
     if j.mode == "audio" {
         push(&["-f", "ba/b", "-x"]);
@@ -619,23 +644,29 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     } else {
         push(&["-f", "bv*+ba/b"]);
         push(&["-S", &video_sort(j)]);
-        push(&["--merge-output-format", &j.container]);
+        // WEBM refuse H.264 et AAC : MKV en secours. (Pas pour MP4 : yt-dlp y
+        // préférerait MKV pour du VP9 ou de l'AV1, que MP4 accepte très bien.)
+        let merge = if j.container == "webm" { "webm/mkv" } else { j.container.as_str() };
+        push(&["--merge-output-format", merge]);
         if j.embed_thumbnail && j.container != "webm" {
-            push(&["--embed-thumbnail"]);
+            // Un WEBM ne peut pas contenir de miniature.
+            push(&["--embed-thumbnail", "--remux-video", "webm>mkv"]);
         }
         if j.subtitles {
             let langs = if j.sub_langs.trim().is_empty() { "fr,en" } else { j.sub_langs.trim() };
             push(&["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--embed-subs"]);
+            // Pas de fichiers .vtt à côté de la vidéo.
+            push(&["--compat-options", "no-keep-subs"]);
         }
     }
 
     if j.embed_metadata {
         push(&["--embed-metadata"]);
     }
-    if j.embed_chapters {
-        push(&["--embed-chapters"]);
-    }
-    if j.sponsorblock {
+    // `--embed-metadata` ajoute les chapitres d'office : le refus doit être explicite.
+    push(&[if j.embed_chapters { "--embed-chapters" } else { "--no-embed-chapters" }]);
+    // Couper les sponsors décalerait les temps demandés pour un extrait.
+    if j.sponsorblock && j.section_start.trim().is_empty() && j.section_end.trim().is_empty() {
         push(&["--sponsorblock-remove", "sponsor,selfpromo,interaction"]);
     }
     if !j.rate_limit.trim().is_empty() {
@@ -644,20 +675,92 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     if j.fragments > 1 {
         push(&["-N", &j.fragments.to_string()]);
     }
-    if !j.keep_mtime {
-        push(&["--no-mtime"]);
-    }
+    push(&[if j.keep_mtime { "--mtime" } else { "--no-mtime" }]);
     push(&["--", &j.url]);
     a
 }
 
-/// Dossier de travail d'un extrait, effacé quoi qu'il arrive.
-struct WorkDir(PathBuf);
+/// Dossier de travail d'un téléchargement, effacé quoi qu'il arrive. Travailler à
+/// part évite de reprendre, d'écraser ou de supprimer un fichier déjà présent qui
+/// porte le même titre. Il est dans la destination pour finir par un renommage.
+struct WorkDir {
+    path: PathBuf,
+    record: PathBuf,
+}
+
+const WORK_PREFIX: &str = ".ydl-";
+
+fn records_dir() -> PathBuf {
+    data_dir().join("work")
+}
+
+impl WorkDir {
+    fn new(dest: &Path, id: &str) -> Result<WorkDir, String> {
+        let name = format!("{WORK_PREFIX}{}", sanitize(id));
+        let w = WorkDir { path: dest.join(&name), record: records_dir().join(&name) };
+        // Noté ailleurs pour le nettoyer au prochain lancement après un arrêt brutal.
+        let _ = std::fs::create_dir_all(records_dir());
+        let _ = std::fs::write(&w.record, w.path.to_string_lossy().as_bytes());
+        std::fs::create_dir_all(&w.path).map_err(|e| format!("Impossible d'écrire dans {} : {e}", dest.display()))?;
+        Ok(w)
+    }
+
+    /// Laisse le dossier en place, maintenant et au prochain lancement.
+    fn keep(self) {
+        let _ = std::fs::remove_file(&self.record);
+        std::mem::forget(self);
+    }
+}
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // Un processus tout juste arrêté peut encore tenir un fichier.
+        for _ in 0..15 {
+            if std::fs::remove_dir_all(&self.path).is_ok() || !self.path.exists() {
+                let _ = std::fs::remove_file(&self.record);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
+}
+
+/// Efface les dossiers de travail laissés par un arrêt brutal.
+fn clean_work_dirs() {
+    for record in std::fs::read_dir(records_dir()).into_iter().flatten().flatten() {
+        let Ok(path) = std::fs::read_to_string(record.path()).map(PathBuf::from) else { continue };
+        let ours = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORK_PREFIX));
+        if ours && path.is_dir() && std::fs::remove_dir_all(&path).is_err() {
+            continue; // réessaie au prochain lancement
+        }
+        let _ = std::fs::remove_file(record.path());
+    }
+}
+
+/// Range un fichier terminé dans `dir` sous un nom libre : « Titre.mp4 », sinon
+/// « Titre (2).mp4 »… N'écrase jamais rien.
+fn place(src: &Path, dir: &Path, stem: &str) -> Result<PathBuf, String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(dir).map_err(|e| format!("Impossible de créer {} : {e}", dir.display()))?;
+    let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let target = (1..)
+        .map(|n| match n {
+            1 => dir.join(format!("{stem}{ext}")),
+            n => dir.join(format!("{stem} ({n}){ext}")),
+        })
+        .find(|p| !p.exists())
+        .unwrap();
+    // Un antivirus peut tenir le fichier quelques instants.
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(src, &target) {
+        tries += 1;
+        if tries > 10 {
+            return Err(format!("Impossible d'enregistrer {} : {e}", target.display()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    Ok(target)
 }
 
 fn num(x: &str) -> Option<f64> {
@@ -679,52 +782,48 @@ fn pp_label(pp: &str) -> String {
 }
 
 #[tauri::command]
-async fn start_download(app: AppHandle, state: State<'_, Downloads>, mut job: JobRequest) -> Result<(), String> {
+async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobRequest) -> Result<(), String> {
     let section = trim::Section::parse(&job.section_start, &job.section_end)?;
     let (app2, source) = (app.clone(), job.cookies_browser.clone());
     let session = tauri::async_runtime::spawn_blocking(move || session::resolve(&app2, &source))
         .await
         .map_err(|e| e.to_string())??;
-    // Un extrait est préparé à part : la vidéo complète éventuellement déjà
-    // présente dans le dossier de destination n'est ni reprise ni écrasée.
-    let dest = PathBuf::from(&job.dest);
-    let work = section.map(|_| WorkDir(dest.join(format!(".extrait-{}", sanitize(&job.id)))));
-    if let Some(w) = &work {
-        std::fs::create_dir_all(&w.0).map_err(|e| format!("Impossible d'écrire dans {} : {e}", dest.display()))?;
-        job.dest = w.0.to_string_lossy().into_owned();
+    if job.dest.trim().is_empty() {
+        return Err("Choisissez un dossier de destination.".into());
     }
-    let args = build_args(&job);
-    let mut child = ytdlp()
-        .args(&session.args)
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
+    let mut target = PathBuf::from(&job.dest);
+    let work = WorkDir::new(&target, &job.id)?;
+    if let Some(sub) = job.subfolder.as_deref().filter(|x| !x.trim().is_empty()) {
+        target.push(sanitize(sub));
+    }
 
     let id = job.id.clone();
-    let map = state.0.clone();
-    map.lock().unwrap().insert(id.clone(), Running { pid: child.id(), cancelled: false });
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    // stderr : on garde les erreurs pour l'affichage.
-    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-    let errs2 = errors.clone();
-    let err_thread = std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let l = line.trim().to_string();
-            if !l.is_empty() && !l.starts_with("WARNING") {
-                let mut e = errs2.lock().unwrap();
-                e.push(l);
-                if e.len() > 20 {
-                    e.remove(0);
-                }
-            }
+    let map = state.map.clone();
+    let mut child = {
+        // Même verrou que la fermeture : rien ne démarre après elle.
+        let mut m = map.lock().unwrap();
+        if state.closing.load(Ordering::Relaxed) {
+            return Err("L'app se ferme.".into());
         }
-    });
+        let child = ytdlp()
+            .args(&session.args)
+            .args(build_args(&job))
+            .current_dir(&work.path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
+        m.insert(id.clone(), Running { pid: child.id(), cancelled: false });
+        child
+    };
+
+    // yt-dlp écrit la progression sur stdout et les étapes de traitement sur stderr.
+    let (tx, rx) = mpsc::channel::<String>();
+    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let tx2 = tx.clone();
+    std::thread::spawn(move || lines(stdout).for_each(|l| drop(tx.send(l))));
+    std::thread::spawn(move || lines(stderr).for_each(|l| drop(tx2.send(l))));
 
     std::thread::spawn(move || {
         let emit = |p: &Progress| {
@@ -733,12 +832,15 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, mut job: Jo
         let mut p = Progress { id: id.clone(), status: "starting".into(), ..Default::default() };
         emit(&p);
 
+        let mut errors: Vec<String> = Vec::new();
+        let mut files: Vec<String> = Vec::new(); // une page peut contenir plusieurs vidéos
         let mut last_format = String::new();
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in rx {
             if let Some(rest) = line.strip_prefix("PROG|") {
-                let f: Vec<&str> = rest.splitn(8, '|').collect();
-                if f.len() < 8 {
+                let f: Vec<&str> = rest.split('|').collect();
+                // Format « NA » : un sous-titre, pas la vidéo ni l'audio.
+                if f.len() < 7 || f[6] == "NA" {
                     continue;
                 }
                 if f[6] != last_format {
@@ -747,7 +849,6 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, mut job: Jo
                 }
                 p.status = "downloading".into();
                 p.stage = None;
-                p.title = Some(f[7].to_string()).filter(|t| t != "NA");
                 p.downloaded = num(f[1]);
                 p.total = num(f[2]).or_else(|| num(f[3]));
                 p.speed = num(f[4]);
@@ -762,87 +863,106 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, mut job: Jo
                     emit(&p);
                 }
             } else if let Some(rest) = line.strip_prefix("PP|") {
-                let f: Vec<&str> = rest.splitn(2, '|').collect();
-                if f.len() == 2 && f[0] == "started" {
+                if let Some(("started", pp)) = rest.split_once('|') {
                     p.status = "processing".into();
-                    p.stage = Some(pp_label(f[1]));
+                    p.stage = Some(pp_label(pp));
                     p.speed = None;
                     p.eta = None;
                     emit(&p);
                 }
             } else if let Some(file) = line.strip_prefix("FILE|") {
-                p.file = Some(file.trim().to_string());
+                files.push(file.to_string());
             } else if let Some((h, fps)) = line.strip_prefix("RES|").and_then(|x| x.split_once('|')) {
                 p.resolution = num(h).map(|h| match num(fps) {
                     Some(f) if f > 31.0 => format!("{h}p{f:.0}"),
                     _ => format!("{h}p"),
                 });
+            } else if !line.trim().is_empty() && !line.starts_with("WARNING") {
+                errors.push(line.trim().to_string());
+                if errors.len() > 20 {
+                    errors.remove(0);
+                }
             }
         }
 
-        let status = child.wait();
+        // Le code de retour signale aussi les étapes secondaires ratées : ce qui
+        // compte est d'avoir reçu un fichier, annoncé seulement une fois complet.
+        let _ = child.wait();
         drop(session);
-        let _ = err_thread.join();
-        let is_cancelled = map.lock().unwrap().get(&id).map(|r| r.cancelled).unwrap_or(false);
-        let downloaded = status.map(|s| s.success()).unwrap_or(false);
-
-        let mut cut = Ok(());
-        if let (true, false, Some(section), Some(w), Some(file)) = (downloaded, is_cancelled, section, &work, p.file.clone()) {
-            p.status = "processing".into();
-            p.speed = None;
-            p.eta = None;
-            let src = PathBuf::from(&file);
-            let sub = src.parent().and_then(|d| d.strip_prefix(&w.0).ok()).unwrap_or(Path::new(""));
-            let mut shown = -1;
-            let result = trim::cut(&src, section, &dest.join(sub), &mut |pid, done| {
-                if let Some(pid) = pid {
-                    // « Annuler » arrête maintenant ffmpeg.
-                    if let Some(r) = map.lock().unwrap().get_mut(&id) {
-                        r.pid = pid;
-                        if r.cancelled {
-                            kill(pid);
-                        }
-                    }
-                }
-                let pct = (done * 100.0) as i32;
-                if pct != shown {
-                    shown = pct;
-                    p.stage = Some(format!("Découpage de l'extrait {pct} %"));
-                    emit(&p);
-                }
-            });
-            cut = result.map(|f| p.file = Some(f.to_string_lossy().into_owned()));
-        }
-        drop(work);
-        let cancelled = map.lock().unwrap().remove(&id).map(|r| r.cancelled).unwrap_or(false);
-
+        let is_cancelled = || map.lock().unwrap().get(&id).map(|r| r.cancelled).unwrap_or(false);
         p.speed = None;
         p.eta = None;
-        p.stage = None;
-        if cancelled {
-            p.status = "cancelled".into();
-        } else if downloaded {
-            match cut {
-                Ok(()) => {
-                    p.status = "done".into();
-                    p.percent = Some(100.0);
+
+        let mut keep_work = false;
+        let result = if is_cancelled() {
+            Err(String::new())
+        } else if files.is_empty() {
+            let e = errors.iter().rev().find(|l| l.starts_with("ERROR")).or_else(|| errors.last());
+            Err(e.map(|e| e.replace("ERROR: ", "")).unwrap_or_else(|| "Échec du téléchargement".into()))
+        } else {
+            let mut finish = |file: &String| {
+                let file = work.path.join(file);
+                let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let (file, stem) = match section {
+                    None => (file, stem),
+                    Some(section) => {
+                        p.status = "processing".into();
+                        let mut shown = -1;
+                        let (f, label) = trim::cut(&file, section, &mut |pid, done| {
+                            if let Some(pid) = pid {
+                                // « Annuler » arrête maintenant ffmpeg.
+                                if let Some(r) = map.lock().unwrap().get_mut(&id) {
+                                    r.pid = pid;
+                                    if r.cancelled {
+                                        kill(pid);
+                                    }
+                                }
+                            }
+                            let pct = (done * 100.0) as i32;
+                            if pct != shown {
+                                shown = pct;
+                                p.stage = Some(format!("Découpage de l'extrait {pct} %"));
+                                emit(&p);
+                            }
+                        })?;
+                        (f, format!("{stem} {label}"))
+                    }
+                };
+                if is_cancelled() {
+                    return Err(String::new());
                 }
-                Err(e) => {
-                    p.status = "error".into();
-                    p.message = Some(e);
+                place(&file, &target, &stem).map_err(|e| {
+                    // Fichier complet mais impossible à ranger : ne pas le perdre.
+                    keep_work = true;
+                    format!("{e}. La vidéo est restée dans {}", file.display())
+                })
+            };
+            let mut last = Err("yt-dlp n'a produit aucun fichier.".to_string());
+            for file in &files {
+                last = finish(file);
+                if last.is_err() {
+                    break;
                 }
             }
-        } else {
-            let e = errors.lock().unwrap();
-            let msg = e
-                .iter()
-                .rev()
-                .find(|l| l.starts_with("ERROR"))
-                .or_else(|| e.last())
-                .cloned()
-                .unwrap_or_else(|| "Échec du téléchargement".into());
-            p.status = "error".into();
-            p.message = Some(msg.replace("ERROR: ", ""));
+            last
+        };
+
+        if keep_work { work.keep() } else { drop(work) }
+        let cancelled = map.lock().unwrap().remove(&id).map(|r| r.cancelled).unwrap_or(false);
+        p.stage = None;
+        match result {
+            // Annulé trop tard : le fichier est déjà rangé, autant le dire.
+            Ok(f) => {
+                p.status = "done".into();
+                p.percent = Some(100.0);
+                p.total = std::fs::metadata(&f).ok().map(|m| m.len() as f64).or(p.total);
+                p.file = Some(f.to_string_lossy().into_owned());
+            }
+            Err(_) if cancelled => p.status = "cancelled".into(),
+            Err(e) => {
+                p.status = "error".into();
+                p.message = Some(e);
+            }
         }
         emit(&p);
     });
@@ -856,7 +976,7 @@ fn kill(pid: u32) {
 
 #[tauri::command]
 fn cancel_download(state: State<Downloads>, id: String) {
-    let mut map = state.0.lock().unwrap();
+    let mut map = state.map.lock().unwrap();
     if let Some(r) = map.get_mut(&id) {
         r.cancelled = true;
         kill(r.pid);
@@ -884,7 +1004,8 @@ fn open_path(path: String, select: bool) -> Result<(), String> {
         if select {
             c.raw_arg(format!("/select,\"{}\"", path.replace('/', "\\")));
         } else {
-            c.arg(path.replace('/', "\\"));
+            // Guillemets explicites : l'explorateur coupe un chemin aux virgules.
+            c.raw_arg(format!("\"{}\"", path.replace('/', "\\")));
         }
     }
     c.spawn().map(|_| ()).map_err(|e| e.to_string())
@@ -895,9 +1016,69 @@ fn read_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
+/// Lie yt-dlp et ffmpeg à l'app : Windows les arrête avec elle, même si elle est
+/// fermée de force (mise à jour, plantage).
+fn stop_children_with_app() -> Result<(), win32job::JobError> {
+    let job = win32job::Job::create()?;
+    let mut info = job.query_extended_limit_info()?;
+    info.limit_kill_on_job_close();
+    job.set_extended_limit_info(&info)?;
+    job.assign_current_process()?;
+    std::mem::forget(job); // Windows le fermera à la fin de l'app
+    Ok(())
+}
+
+/// Fermeture pendant un téléchargement : demande, puis arrête et nettoie tout.
+fn confirm_close(app: AppHandle) {
+    let state = app.state::<Downloads>();
+    if state.asking.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (map, asking, closing) = (state.map.clone(), state.asking.clone(), state.closing.clone());
+    std::thread::spawn(move || {
+        let answer = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("YoutubeDL Studio")
+            .set_description("Des téléchargements sont en cours. Quitter quand même ? Ils seront annulés.")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            asking.store(false, Ordering::Relaxed);
+            return;
+        }
+        {
+            let mut m = map.lock().unwrap();
+            closing.store(true, Ordering::Relaxed);
+            for r in m.values_mut() {
+                r.cancelled = true;
+                kill(r.pid);
+            }
+        }
+        for _ in 0..50 {
+            if map.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        app.exit(0);
+    });
+}
+
 fn main() {
-    session::clean_leftovers();
+    let _ = stop_children_with_app();
     tauri::Builder::default()
+        // Une seule app à la fois : relancer remet la fenêtre ouverte au premier plan.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
+        .setup(|_| {
+            session::clean_leftovers();
+            clean_work_dirs();
+            Ok(())
+        })
         .manage(Downloads::default())
         .invoke_handler(tauri::generate_handler![
             check_tools,
@@ -915,11 +1096,51 @@ fn main() {
             read_clipboard
         ])
         .on_window_event(|w, e| {
-            // Ne pas laisser tourner l'app pour une fenêtre YouTube restée ouverte.
-            if w.label() == "main" && matches!(e, tauri::WindowEvent::Destroyed) {
-                w.app_handle().exit(0);
+            if w.label() != "main" {
+                return;
+            }
+            match e {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if !w.state::<Downloads>().map.lock().unwrap().is_empty() {
+                        api.prevent_close();
+                        confirm_close(w.app_handle().clone());
+                    }
+                }
+                // Ne pas laisser tourner l'app pour une fenêtre YouTube restée ouverte.
+                tauri::WindowEvent::Destroyed => w.app_handle().exit(0),
+                _ => {}
             }
         })
         .run(tauri::generate_context!())
         .expect("erreur au lancement de YoutubeDL Studio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_survive_bad_encoding() {
+        let v: Vec<String> = lines(&b"FILE|\xc9t\xe9.mp4\r\nsuite\n"[..]).collect();
+        assert_eq!(v, ["FILE|\u{fffd}t\u{fffd}.mp4", "suite"]);
+    }
+
+    #[test]
+    fn folder_names_stay_valid_once_cut() {
+        assert_eq!(sanitize(&format!("{} suite du titre", "a".repeat(119))), "a".repeat(119));
+        assert_eq!(sanitize(" a/b: c... "), "a_b_ c");
+        assert_eq!(sanitize(" . "), "Playlist");
+    }
+
+    #[test]
+    fn place_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("ydl-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Titre v1.5.mp4"), "ancien").unwrap();
+        std::fs::write(dir.join("src.mp4"), "nouveau").unwrap();
+        let out = place(&dir.join("src.mp4"), &dir, "Titre v1.5").unwrap();
+        assert_eq!(out, dir.join("Titre v1.5 (2).mp4"));
+        assert_eq!(std::fs::read_to_string(dir.join("Titre v1.5.mp4")).unwrap(), "ancien");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

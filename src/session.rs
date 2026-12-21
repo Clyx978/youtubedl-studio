@@ -64,6 +64,8 @@ fn keep_alive(app: &AppHandle) {
     let before = token(app);
     let loaded = Arc::new(AtomicBool::new(false));
     let flag = loaded.clone();
+    // Noté même en cas d'échec : hors ligne, chaque téléchargement attendrait.
+    *last = Some(Instant::now());
     let window = WebviewWindowBuilder::new(app, "keepalive", WebviewUrl::External("https://www.youtube.com/".parse().unwrap()))
         .visible(false)
         .skip_taskbar(true)
@@ -85,7 +87,6 @@ fn keep_alive(app: &AppHandle) {
             loaded_at = Some(Instant::now());
         }
         if token(app) != before || loaded_at.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
-            *last = Some(Instant::now());
             break;
         }
     }

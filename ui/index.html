@@ -152,7 +152,7 @@
             <label class="toggle"><input type="checkbox" id="opt-thumb" /><span class="track"><span class="knob"></span></span><span>Intégrer la miniature<small>Pochette dans le fichier</small></span></label>
             <label class="toggle"><input type="checkbox" id="opt-meta" /><span class="track"><span class="knob"></span></span><span>Métadonnées<small>Titre, artiste, date…</small></span></label>
             <label class="toggle"><input type="checkbox" id="opt-chapters" /><span class="track"><span class="knob"></span></span><span>Chapitres<small>Si la vidéo en a</small></span></label>
-            <label class="toggle"><input type="checkbox" id="opt-sponsor" /><span class="track"><span class="knob"></span></span><span>Couper les sponsors<small>Via SponsorBlock</small></span></label>
+            <label class="toggle"><input type="checkbox" id="opt-sponsor" /><span class="track"><span class="knob"></span></span><span>Couper les sponsors<small>Via SponsorBlock, sauf pour un extrait</small></span></label>
             <label class="toggle"><input type="checkbox" id="opt-subs" /><span class="track"><span class="knob"></span></span><span>Sous-titres<small>Intégrés à la vidéo</small></span></label>
             <label class="toggle"><input type="checkbox" id="opt-mtime" /><span class="track"><span class="knob"></span></span><span>Date d'origine<small>Date du fichier = date de mise en ligne</small></span></label>
 
@@ -190,7 +190,7 @@
               </select>
             </div>
             <div class="mini-field span2" id="section-field">
-              <label>Extrait seulement <i class="hint" title="Garde seulement cette partie, coupée précisément. Format 1:30 ou 1:02:03. Laissez vide pour tout garder.">?</i></label>
+              <label>Extrait seulement <i class="hint" title="Garde seulement cette partie, coupée précisément. Format 1:30 ou 1:02:03. Laissez vide pour tout garder. Les sponsors ne sont pas coupés dans un extrait.">?</i></label>
               <div class="range">
                 <input type="text" id="opt-start" autocomplete="off" placeholder="Début (ex. 0:30)" />
                 <span>→</span>
@@ -258,6 +258,6 @@
   </div>
 
   <div class="toasts" id="toasts"></div>
-  <script src="app.js?v=6"></script>
+  <script src="app.js?v=7"></script>
 </body>
 </html>

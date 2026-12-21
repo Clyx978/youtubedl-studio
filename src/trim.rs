@@ -3,9 +3,9 @@
 // Une simple copie des flux ne peut couper que sur une image clé (écart de
 // plusieurs secondes) et la miniature intégrée décale le début de l'image. On
 // réencode donc la vidéo, puis on remet la miniature dans un second passage.
-use crate::{command, ffmpeg_path, find_tool};
+use crate::{command, ffmpeg_path, find_tool, lines};
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -69,6 +69,7 @@ struct Media {
     duration: f64,
     video: Option<(u64, bool)>, // index du flux, 10 bits
     cover: Option<(u64, bool)>, // index du flux, PNG
+    subtitles: Vec<String>, // langue de chaque piste
 }
 
 fn probe(src: &Path) -> Result<Media, String> {
@@ -82,8 +83,15 @@ fn probe(src: &Path) -> Result<Media, String> {
         duration: v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0),
         video: None,
         cover: None,
+        subtitles: Vec::new(),
     };
-    for s in v["streams"].as_array().into_iter().flatten().filter(|s| s["codec_type"] == "video") {
+    for s in v["streams"].as_array().into_iter().flatten() {
+        if s["codec_type"] == "subtitle" {
+            m.subtitles.push(s["tags"]["language"].as_str().unwrap_or("und").to_string());
+        }
+        if s["codec_type"] != "video" {
+            continue;
+        }
         let i = s["index"].as_u64();
         if s["disposition"]["attached_pic"] == 1 {
             m.cover = m.cover.or(i.map(|i| (i, s["codec_name"] == "png")));
@@ -111,7 +119,7 @@ fn ffmpeg(args: &[String], on: &mut dyn FnMut(Option<u32>, f64)) -> Result<(), S
         let _ = stderr.read_to_end(&mut b);
         String::from_utf8_lossy(&b).trim().to_string()
     });
-    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+    for line in lines(child.stdout.take().unwrap()) {
         if let Some(us) = line.strip_prefix("out_time_us=").and_then(|x| x.trim().parse::<f64>().ok()) {
             on(None, us / 1e6);
         }
@@ -125,9 +133,31 @@ fn strings(a: &[&str]) -> Vec<String> {
     a.iter().map(|x| x.to_string()).collect()
 }
 
-/// Coupe `src` et range le résultat dans `out_dir`, sans jamais écraser un
-/// fichier existant. Renvoie le fichier créé.
-pub fn cut(src: &Path, section: Section, out_dir: &Path, on: &mut dyn FnMut(Option<u32>, f64)) -> Result<PathBuf, String> {
+/// Garde les sous-titres SRT entre `start` et `start + length`, recalés à zéro.
+fn shift_srt(srt: &str, start: f64, length: f64) -> String {
+    let time = |t: f64| {
+        let ms = (t * 1000.0).round() as u64;
+        format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+    };
+    let mut out = String::new();
+    let mut n = 0;
+    for block in srt.replace('\r', "").split("\n\n") {
+        let mut l = block.trim_start_matches('\n').lines().skip_while(|l| !l.contains(" --> "));
+        let Some((a, b)) = l.next().and_then(|t| t.split_once(" --> ")) else { continue };
+        let (Some(a), Some(b)) = (parse_time(a), parse_time(b)) else { continue };
+        let (a, b) = ((a - start).max(0.0), (b - start).min(length));
+        let text = l.collect::<Vec<_>>().join("\n");
+        if b > a && !text.trim().is_empty() {
+            n += 1;
+            out.push_str(&format!("{n}\n{} --> {}\n{text}\n\n", time(a), time(b)));
+        }
+    }
+    out
+}
+
+/// Coupe `src`. Renvoie le fichier créé, à côté de `src`, et l'étiquette à
+/// ajouter à son nom.
+pub fn cut(src: &Path, section: Section, on: &mut dyn FnMut(Option<u32>, f64)) -> Result<(PathBuf, String), String> {
     let media = probe(src)?;
     if media.duration > 0.0 && section.start >= media.duration {
         return Err(format!(
@@ -148,9 +178,27 @@ pub fn cut(src: &Path, section: Section, out_dir: &Path, on: &mut dyn FnMut(Opti
     let step2 = src.with_extension(format!("cut2.{ext}"));
     let (ss, t) = (format!("{:.3}", section.start), format!("{length:.3}"));
 
+    // En MP4, ffmpeg décale les sous-titres coupés : on les recale nous-mêmes.
+    let mut subs: Vec<(String, &str)> = Vec::new();
+    if ext == "mp4" {
+        for (i, language) in media.subtitles.iter().enumerate() {
+            let file = src.with_extension(format!("sub{i}.srt"));
+            let path = file.to_string_lossy().into_owned();
+            ffmpeg(&strings(&["-i", &input, "-map", &format!("0:s:{i}"), "-c:s", "srt", &path]), &mut |pid, _| on(pid, 0.0))?;
+            let text = shift_srt(&String::from_utf8_lossy(&std::fs::read(&file).unwrap_or_default()), section.start, length);
+            if !text.is_empty() {
+                std::fs::write(&file, text).map_err(|e| e.to_string())?;
+                subs.push((path, language));
+            }
+        }
+    }
+
     let mut a;
     if let Some((index, ten_bits)) = media.video {
-        a = strings(&["-ss", &ss, "-i", &input, "-t", &t, "-map", &format!("0:{index}"), "-map", "0:a?", "-map", "0:s?", "-c:s", "copy"]);
+        a = strings(&["-ss", &ss, "-i", &input, "-t", &t, "-map", &format!("0:{index}"), "-map", "0:a?"]);
+        if ext != "mp4" {
+            a.extend(strings(&["-map", "0:s?", "-c:s", "copy"]));
+        }
         a.extend(if ext == "webm" {
             strings(&["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-deadline", "realtime", "-cpu-used", "4", "-row-mt", "1", "-c:a", "libopus", "-b:a", "160k"])
         } else if ten_bits {
@@ -169,19 +217,35 @@ pub fn cut(src: &Path, section: Section, out_dir: &Path, on: &mut dyn FnMut(Opti
     ffmpeg(&a, &mut |pid, secs| on(pid, if length > 0.0 { (secs / length).clamp(0.0, 1.0) } else { 0.0 }))?;
 
     let mut result = step1.clone();
-    if let Some((cover, png)) = media.cover {
+    if media.cover.is_some() || !subs.is_empty() {
         let mut a = strings(&["-i", &step1.to_string_lossy()]);
-        if ext == "mkv" {
+        match media.cover {
             // En MKV la miniature est une pièce jointe, pas un flux.
-            let (kind, mime) = if png { ("png", "image/png") } else { ("jpg", "image/jpeg") };
-            let image = src.with_extension(format!("cover.{kind}")).to_string_lossy().into_owned();
-            let _ = ffmpeg(&strings(&["-i", &input, "-map", &format!("0:{cover}"), "-c", "copy", "-frames:v", "1", "-update", "1", &image]), &mut |_, _| {});
-            a.extend(strings(&["-map", "0", "-c", "copy", "-attach", &image]));
-            a.extend(strings(&["-metadata:s:t", &format!("mimetype={mime}"), "-metadata:s:t", &format!("filename=cover.{kind}")]));
-        } else {
-            let n = if media.video.is_some() { 1 } else { 0 };
-            a.extend(strings(&["-i", &input, "-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-map", &format!("1:{cover}")]));
-            a.extend(strings(&["-c", "copy", "-map_metadata", "0", "-map_chapters", "0", &format!("-disposition:v:{n}"), "attached_pic"]));
+            Some((cover, png)) if ext == "mkv" => {
+                let (kind, mime) = if png { ("png", "image/png") } else { ("jpg", "image/jpeg") };
+                let image = src.with_extension(format!("cover.{kind}")).to_string_lossy().into_owned();
+                let _ = ffmpeg(&strings(&["-i", &input, "-map", &format!("0:{cover}"), "-c", "copy", "-frames:v", "1", "-update", "1", &image]), &mut |_, _| {});
+                a.extend(strings(&["-map", "0", "-c", "copy", "-attach", &image]));
+                a.extend(strings(&["-metadata:s:t", &format!("mimetype={mime}"), "-metadata:s:t", &format!("filename=cover.{kind}")]));
+            }
+            cover => {
+                a.extend(strings(&["-i", &input]));
+                for (file, _) in &subs {
+                    a.extend(strings(&["-i", file]));
+                }
+                a.extend(strings(&["-map", "0:V?", "-map", "0:a?", "-map", "0:s?"]));
+                for (i, (_, language)) in subs.iter().enumerate() {
+                    a.extend(strings(&["-map", &(i + 2).to_string(), &format!("-metadata:s:s:{i}"), &format!("language={language}")]));
+                }
+                if let Some((cover, _)) = cover {
+                    let n = if media.video.is_some() { 1 } else { 0 };
+                    a.extend(strings(&["-map", &format!("1:{cover}"), &format!("-disposition:v:{n}"), "attached_pic"]));
+                }
+                a.extend(strings(&["-c", "copy", "-map_metadata", "0", "-map_chapters", "0"]));
+            }
+        }
+        if !subs.is_empty() {
+            a.extend(strings(&["-c:s", "mov_text"]));
         }
         if ext == "mp4" {
             a.extend(strings(&["-movflags", "+faststart"]));
@@ -192,19 +256,11 @@ pub fn cut(src: &Path, section: Section, out_dir: &Path, on: &mut dyn FnMut(Opti
             result = step2;
         }
     }
-
-    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-    let label = section.label(media.duration);
-    let target = (1..)
-        .map(|n| match n {
-            1 => out_dir.join(format!("{stem} {label}.{ext}")),
-            n => out_dir.join(format!("{stem} {label} ({n}).{ext}")),
-        })
-        .find(|p| !p.exists())
-        .unwrap();
-    std::fs::rename(&result, &target).map_err(|e| e.to_string())?;
-    Ok(target)
+    // Garde la date du fichier (option « Date d'origine »).
+    if let Ok(t) = std::fs::metadata(src).and_then(|m| m.modified()) {
+        let _ = std::fs::File::options().write(true).open(&result).and_then(|f| f.set_modified(t));
+    }
+    Ok((result, section.label(media.duration)))
 }
 
 #[cfg(test)]
@@ -269,10 +325,9 @@ mod tests {
             std::fs::rename(dir.join(&full), dir.join(&src)).unwrap();
         }
         let section = Section::parse("0:13", "0:23").unwrap().unwrap();
-        let out = dir.join("out");
-        let first = cut(&dir.join(&src), section, &out, &mut |_, _| {}).unwrap();
-        let second = cut(&dir.join(&src), section, &out, &mut |_, _| {}).unwrap();
-        assert_ne!(first, second);
+        let (first, label) = cut(&dir.join(&src), section, &mut |_, _| {}).unwrap();
+        assert_eq!(label, "[0m13-0m23]");
+        assert_eq!(first.extension().unwrap().to_str().unwrap(), ext);
         let v = json(&first);
         let near = |x: &Value, want: f64, what: &str| {
             if let Some(x) = x.as_str().and_then(|x| x.parse::<f64>().ok()) {
@@ -295,6 +350,33 @@ mod tests {
             let end: f64 = c["end_time"].as_str().unwrap().parse().unwrap();
             assert!(end < 10.2, "{name} chapitre jusqu'à {end}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sous-titres à 11-14 s (à cheval sur le début), 16-18 s et 30-32 s ; coupe 13-23 s.
+    #[test]
+    fn cut_mp4_subtitles_stay_in_sync() {
+        let dir = std::env::temp_dir().join(format!("ydl-trim-subs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("s.srt"), "1\n00:00:11,000 --> 00:00:14,000\nun\n\n2\n00:00:16,000 --> 00:00:18,000\ndeux\n\n3\n00:00:30,000 --> 00:00:32,000\ntrois\n").unwrap();
+        let o = command("ffmpeg").current_dir(&dir)
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=40", "-f", "lavfi", "-i", "sine=440:d=40", "-i", "s.srt"])
+            .args(["-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-preset", "ultrafast", "-g", "150", "-c:a", "aac", "-c:s", "mov_text", "src.mp4"])
+            .output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let section = Section::parse("0:13", "0:23").unwrap().unwrap();
+        let (out, _) = cut(&dir.join("src.mp4"), section, &mut |_, _| {}).unwrap();
+        assert_eq!(out.extension().unwrap(), "mp4");
+        let d: f64 = json(&out)["format"]["duration"].as_str().unwrap().parse().unwrap();
+        assert!((d - 10.0).abs() < 0.15, "durée {d}");
+        let o = command("ffmpeg").args(["-loglevel", "error", "-i"]).arg(&out).args(["-map", "0:s", "-f", "srt", "-"]).output().unwrap();
+        let srt = String::from_utf8_lossy(&o.stdout).replace('\r', "");
+        let cue = srt.lines().zip(srt.lines().skip(1)).find(|(_, t)| *t == "deux").map(|(t, _)| t.to_string());
+        let cue = cue.unwrap_or_else(|| panic!("sous-titre perdu : {srt}"));
+        assert!(cue.starts_with("00:00:03,0") || cue.starts_with("00:00:02,9"), "{srt}");
+        assert!(cue.contains("--> 00:00:05,0") || cue.contains("--> 00:00:04,9"), "{srt}");
+        assert!(srt.contains("00:00:00,000 --> 00:00:01,0"), "{srt}");
+        assert!(!srt.contains("trois"), "{srt}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

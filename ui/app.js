@@ -68,6 +68,9 @@ function fmtEta(s) { if (s == null) return ""; return s < 60 ? `${Math.round(s)}
 const isUrl = (s) => /^https?:\/\/\S+$/i.test((s || "").trim());
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
+// Adresse d'image sans caractère qui permettrait de sortir de url('…').
+const thumb = (u) => (/^https?:/i.test(u || "") ? esc(String(u).replace(/['"()\\\s<>]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0"))) : "");
+
 function toast(msg, kind = "") {
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
@@ -166,22 +169,27 @@ $("#btn-update").addEventListener("click", async (e) => {
 // Analyse
 // ---------------------------------------------------------------------------
 const urlInput = $("#url");
+let analysis = 0; // numéro de la dernière analyse : une réponse plus ancienne est ignorée
 
 async function analyze() {
   const url = urlInput.value.trim();
   if (!url) { urlInput.focus(); return; }
   if (!isUrl(url)) { toast("Ce n'est pas un lien valide (il doit commencer par http).", "err"); return; }
   const btn = $("#btn-analyze");
+  const run = ++analysis;
   btn.classList.add("loading"); btn.disabled = true;
   info = null; renderPreviewLoading(); updateDownloadBtn();
   try {
-    info = await analyzeWithSession(url);
+    const found = await analyzeWithSession(url);
+    if (run !== analysis) return;
+    info = found;
     selected = new Set(info.entries.map((_, i) => i));
     filter = "";
     renderPreview();
   } catch (err) {
-    renderPreviewError(String(err));
+    if (run === analysis) renderPreviewError(String(err));
   } finally {
+    if (run !== analysis) return;
     btn.classList.remove("loading"); btn.disabled = false;
     updateDownloadBtn(); updateAvailability();
   }
@@ -209,6 +217,14 @@ document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
     e.preventDefault(); pasteFromClipboard();
   }
+});
+
+// Lien déposé sur la fenêtre : l'utiliser, au lieu de quitter l'app pour ce site.
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const url = (e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain") || "").trim().split(/\s+/)[0];
+  if (isUrl(url)) { urlInput.value = url; hideClip(); analyze(); }
 });
 
 // Détection d'un lien dans le presse-papiers au retour sur l'app
@@ -364,7 +380,7 @@ function renderPreview() {
     if (info.filesize) tags.push(`<span class="tag">~${fmtBytes(info.filesize)}</span>`);
     preview.innerHTML = `
       <div class="video-card">
-        <div class="thumb" style="background-image:url('${esc(info.thumbnail || "")}')">
+        <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')">
           ${info.duration ? `<span class="dur">${fmtDur(info.duration)}</span>` : ""}
         </div>
         <div class="vinfo">
@@ -378,7 +394,7 @@ function renderPreview() {
     preview.innerHTML = `
       <div class="playlist">
         <div class="pl-head">
-          <div class="thumb" style="background-image:url('${esc(info.thumbnail || "")}')"><div class="badge">${info.entries.length}<br><small>vidéos</small></div></div>
+          <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')"><div class="badge">${info.entries.length}<br><small>vidéos</small></div></div>
           <div class="vinfo">
             <h3 title="${esc(info.title)}">${esc(info.title)}</h3>
             <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span>${info.entries.length} vidéos</span>${total ? `<span>${fmtDur(total)} au total</span>` : ""}</div>
@@ -419,7 +435,7 @@ function renderPlaylistItems() {
       <div class="pl-item ${on ? "" : "off"}" data-i="${i}">
         <input type="checkbox" class="check" ${on ? "checked" : ""} tabindex="-1"/>
         <span class="idx">${i + 1}</span>
-        <span class="mini" style="background-image:url('${esc(e.thumbnail || "")}')"></span>
+        <span class="mini" style="background-image:url('${thumb(e.thumbnail)}')"></span>
         <span class="t" title="${esc(e.title)}">${esc(e.title)}</span>
         <span class="d">${fmtDur(e.duration)}</span>
       </div>`);
@@ -506,7 +522,13 @@ function updateDownloadBtn() {
   const btn = $("#btn-download"), lbl = $("#download-label");
   if (!info) { btn.disabled = true; lbl.textContent = "Télécharger"; return; }
   const what = settings.mode === "audio" ? "l'audio" : "la vidéo";
-  if (info.kind === "video") { btn.disabled = false; lbl.textContent = `Télécharger ${what}`; return; }
+  if (info.kind === "video") {
+    btn.disabled = false;
+    // Rappelle l'extrait, réglé dans une section qui peut être repliée.
+    const a = $("#opt-start").value.trim(), b = $("#opt-end").value.trim();
+    lbl.textContent = a || b ? `Télécharger l'extrait ${a || "0:00"} → ${b || "fin"}` : `Télécharger ${what}`;
+    return;
+  }
   const n = selected.size;
   btn.disabled = n === 0;
   lbl.textContent = n ? `Télécharger ${n} ${settings.mode === "audio" ? "piste" : "vidéo"}${n > 1 ? "s" : ""}` : "Sélectionnez au moins une vidéo";
@@ -560,8 +582,11 @@ $("#btn-download").addEventListener("click", () => {
   if (info.kind === "video") {
     add.push({ title: info.title, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: start, sectionEnd: end } });
   } else {
+    const seen = new Set();
     [...selected].sort((a, b) => a - b).forEach((i) => {
       const e = info.entries[i];
+      if (seen.has(e.url)) return; // même vidéo deux fois dans la playlist
+      seen.add(e.url);
       add.push({
         title: e.title, thumb: e.thumbnail,
         req: { ...base, url: e.url, subfolder: settings.plSubfolder ? info.title : null, index: settings.plNumber ? i + 1 : null },
@@ -628,7 +653,6 @@ listen("dl-progress", (ev) => {
     stream: p.stream, stage: p.stage, file: p.file || j.file, message: p.message, resolution: p.resolution,
   });
   if (p.percent != null) j.percent = p.percent;
-  if (p.title && (!j.title || j.title === j.req.url)) j.title = p.title;
   renderJob(j);
   if (wasActive && !ACTIVE.includes(j.status)) {
     if (j.status === "done") notifyDone(j);
@@ -679,7 +703,7 @@ function jobHtml(j) {
 
   const pct = j.status === "done" ? 100 : j.status === "processing" ? 100 : j.percent || 0;
   return `
-    <div class="jthumb" style="background-image:url('${esc(j.thumb || "")}')"><span class="ico">${j.mode === "audio" ? ICON.audio : ICON.video}</span></div>
+    <div class="jthumb" style="background-image:url('${thumb(j.thumb)}')"><span class="ico">${j.mode === "audio" ? ICON.audio : ICON.video}</span></div>
     <div class="jbody">
       <div class="jtop"><span class="jtitle" title="${esc(j.title)}">${esc(j.title || j.req.url)}</span><span class="jactions">${actions.join("")}</span></div>
       <div class="bar"><span style="width:${pct}%"></span></div>
@@ -800,13 +824,11 @@ bindInput("#opt-cookies", "cookiesBrowser");
 bindInput("#opt-rate", "rateLimit");
 bindInput("#opt-frag", "fragments", true);
 bindInput("#opt-parallel", "parallel", true);
+["#opt-start", "#opt-end"].forEach((id) => $(id).addEventListener("input", updateDownloadBtn));
 setMode(settings.mode);
 renderDest();
 refreshAccount().catch(() => {});
 refreshTools().catch((e) => toast(String(e), "err"));
-window.addEventListener("beforeunload", (e) => {
-  if ([...jobs.values()].some((j) => ACTIVE.includes(j.status))) { e.preventDefault(); e.returnValue = ""; }
-});
 urlInput.focus();
 
 // ---------------------------------------------------------------------------
