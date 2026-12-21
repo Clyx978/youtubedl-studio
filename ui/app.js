@@ -1,0 +1,767 @@
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Pont avec le backend Rust (Tauri). Hors Tauri (aperçu navigateur), on simule.
+// ---------------------------------------------------------------------------
+const T = window.__TAURI__;
+const invoke = T ? T.core.invoke : mockInvoke;
+const listen = T ? T.event.listen : (_n, cb) => { mockEmit.handler = cb; return Promise.resolve(() => {}); };
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+
+const ICON = {
+  video: '<svg viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg>',
+  audio: '<svg viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>',
+  x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+  folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  play: '<svg viewBox="0 0 24 24"><path d="M7 5v14l12-7z"/></svg>',
+  retry: '<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
+};
+
+// ---------------------------------------------------------------------------
+// Réglages persistants
+// ---------------------------------------------------------------------------
+const DEFAULTS = {
+  mode: "video", quality: "best", container: "mp4", compat: true,
+  audioFormat: "mp3", audioQuality: "0", dest: "",
+  embedThumbnail: true, embedMetadata: true, embedChapters: true,
+  subtitles: false, subLangs: "fr,en", sponsorblock: false, keepMtime: false,
+  template: "title", cookiesBrowser: "", rateLimit: "", fragments: 4, parallel: 2,
+  plSubfolder: true, plNumber: true,
+};
+const settings = Object.assign({}, DEFAULTS, safeParse(localStorage.getItem("ytdl-settings")));
+function save() { localStorage.setItem("ytdl-settings", JSON.stringify(settings)); }
+function safeParse(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
+
+// ---------------------------------------------------------------------------
+// État
+// ---------------------------------------------------------------------------
+let info = null;          // résultat de l'analyse
+let selected = new Set(); // index sélectionnés (playlist)
+let filter = "";
+const jobs = new Map();   // id -> job
+let lastClip = "";
+
+// ---------------------------------------------------------------------------
+// Utilitaires
+// ---------------------------------------------------------------------------
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function fmtDur(sec) {
+  if (sec == null || isNaN(sec)) return "";
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+}
+function fmtBytes(b) {
+  if (b == null || isNaN(b)) return "";
+  const u = ["o", "Ko", "Mo", "Go", "To"]; let i = 0;
+  while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return `${b.toFixed(b >= 100 || i === 0 ? 0 : 1)} ${u[i]}`;
+}
+const fmtSpeed = (b) => (b ? `${fmtBytes(b)}/s` : "");
+function fmtEta(s) { if (s == null) return ""; return s < 60 ? `${Math.round(s)} s` : fmtDur(s); }
+const isUrl = (s) => /^https?:\/\/\S+$/i.test((s || "").trim());
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+function toast(msg, kind = "") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.innerHTML = `<span class="dot"></span><span>${esc(msg)}</span>`;
+  $("#toasts").appendChild(el);
+  setTimeout(() => { el.classList.add("out"); setTimeout(() => el.remove(), 300); }, kind === "err" ? 6000 : 3500);
+}
+
+// ---------------------------------------------------------------------------
+// Outils (yt-dlp / ffmpeg)
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Premier lancement : téléchargement des composants
+// ---------------------------------------------------------------------------
+const COMPONENTS = {
+  ytdlp: { name: "yt-dlp", desc: "Le moteur de téléchargement", size: "~25 Mo" },
+  ffmpeg: { name: "FFmpeg", desc: "Fusion audio/vidéo et conversion", size: "~120 Mo" },
+  deno: { name: "Deno", desc: "Requis par YouTube pour déchiffrer les vidéos", size: "~45 Mo" },
+};
+let setupRunning = false;
+
+async function runSetup(missing) {
+  if (setupRunning) return;
+  setupRunning = true;
+  $("#setup").classList.remove("hidden");
+  $("#setup-error").classList.add("hidden");
+  $("#setup-retry").classList.add("hidden");
+  $("#setup-list").innerHTML = missing.map((c) => `
+    <div class="setup-item" id="setup-${c}">
+      <div class="row"><div><div class="name">${COMPONENTS[c].name}</div><div class="desc">${COMPONENTS[c].desc}</div></div>
+      <span class="state">En attente · ${COMPONENTS[c].size}</span></div>
+      <div class="bar"><span></span></div>
+    </div>`).join("");
+  try {
+    await invoke("install_tools", { components: missing });
+    $("#setup").classList.add("hidden");
+    toast("Tout est prêt ! Collez un lien pour commencer.", "ok");
+  } catch (err) {
+    $("#setup-error").textContent = `${err}\n\nVérifiez votre connexion internet puis réessayez.`;
+    $("#setup-error").classList.remove("hidden");
+    $("#setup-retry").classList.remove("hidden");
+  }
+  setupRunning = false;
+  refreshTools();
+}
+
+listen("setup-progress", (ev) => {
+  const p = ev.payload;
+  const el = $(`#setup-${p.component}`);
+  if (!el) return;
+  el.className = `setup-item ${p.status}`;
+  const bar = $(".bar span", el), st = $(".state", el);
+  if (p.status === "downloading") {
+    const pct = p.total ? (p.downloaded / p.total) * 100 : 0;
+    bar.style.width = `${pct}%`;
+    st.textContent = p.total ? `${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}` : fmtBytes(p.downloaded);
+  } else if (p.status === "extracting") {
+    st.textContent = "Extraction…";
+  } else if (p.status === "done") {
+    bar.style.width = "100%"; st.textContent = "Installé ✓";
+  } else if (p.status === "error") {
+    st.textContent = "Échec";
+  }
+});
+
+$("#setup-retry").addEventListener("click", async () => {
+  const t = await invoke("check_tools");
+  if (t.missing.length) runSetup(t.missing); else $("#setup").classList.add("hidden");
+});
+
+async function refreshTools() {
+  const t = await invoke("check_tools");
+  renderSession(t.browsers || []);
+  if (t.missing && t.missing.length && !setupRunning && $("#setup").classList.contains("hidden")) runSetup(t.missing);
+  const set = (id, ok, txt) => { const p = $(id); p.className = `pill ${ok ? "ok" : "bad"}`; p.innerHTML = `<i></i>${esc(txt)}`; };
+  set("#pill-ytdlp", !!t.ytdlp, t.ytdlp ? `yt-dlp ${t.ytdlp}` : "yt-dlp introuvable");
+  set("#pill-ffmpeg", !!t.ffmpeg, t.ffmpeg ? `ffmpeg ${t.ffmpeg.replace(/-.*$/, "")}` : "ffmpeg introuvable");
+  set("#pill-js", !!t.jsRuntime, t.jsRuntime ? `JS : ${t.jsRuntime}` : "Pas de runtime JS");
+  $("#pill-js").title = "Runtime JavaScript utilisé par yt-dlp pour YouTube";
+  if (!settings.dest) { settings.dest = t.defaultDir; save(); renderDest(); }
+}
+
+$("#btn-update").addEventListener("click", async (e) => {
+  const b = e.currentTarget; b.disabled = true;
+  toast("Mise à jour de yt-dlp…");
+  try {
+    const out = await invoke("update_ytdlp");
+    const line = out.trim().split(/\r?\n/).filter(Boolean).pop() || "Terminé";
+    toast(/up to date|already satisfied|à jour/i.test(out) ? "yt-dlp est déjà à jour." : line, "ok");
+    refreshTools();
+  } catch (err) { toast(`Échec de la mise à jour : ${String(err).slice(0, 200)}`, "err"); }
+  b.disabled = false;
+});
+
+// ---------------------------------------------------------------------------
+// Analyse
+// ---------------------------------------------------------------------------
+const urlInput = $("#url");
+
+async function analyze() {
+  const url = urlInput.value.trim();
+  if (!url) { urlInput.focus(); return; }
+  if (!isUrl(url)) { toast("Ce n'est pas un lien valide (il doit commencer par http).", "err"); return; }
+  const btn = $("#btn-analyze");
+  btn.classList.add("loading"); btn.disabled = true;
+  info = null; renderPreviewLoading(); updateDownloadBtn();
+  try {
+    info = await invoke("analyze", { url, cookiesBrowser: settings.cookiesBrowser || null });
+    selected = new Set(info.entries.map((_, i) => i));
+    filter = "";
+    renderPreview();
+  } catch (err) {
+    renderPreviewError(String(err));
+  } finally {
+    btn.classList.remove("loading"); btn.disabled = false;
+    updateDownloadBtn(); updateAvailability();
+  }
+}
+
+$("#btn-analyze").addEventListener("click", analyze);
+urlInput.addEventListener("keydown", (e) => { if (e.key === "Enter") analyze(); });
+urlInput.addEventListener("paste", () => setTimeout(() => { if (isUrl(urlInput.value)) analyze(); }, 0));
+
+async function pasteFromClipboard() {
+  let text = "";
+  try { text = (await invoke("read_clipboard")) || ""; } catch { /* rien */ }
+  if (!text) { try { text = await navigator.clipboard.readText(); } catch { /* rien */ } }
+  text = text.trim();
+  if (!text) { toast("Le presse-papiers est vide."); return; }
+  urlInput.value = text;
+  hideClip();
+  if (isUrl(text)) analyze();
+}
+$("#btn-paste").addEventListener("click", pasteFromClipboard);
+
+// Ctrl+V n'importe où (hors champ de saisie) => coller et analyser
+document.addEventListener("keydown", (e) => {
+  const tag = document.activeElement?.tagName;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+    e.preventDefault(); pasteFromClipboard();
+  }
+});
+
+// Détection d'un lien dans le presse-papiers au retour sur l'app
+async function checkClipboard() {
+  if (!T) return;
+  let text = "";
+  try { text = ((await invoke("read_clipboard")) || "").trim(); } catch { return; }
+  if (!isUrl(text) || text === lastClip || text === urlInput.value.trim()) return;
+  if (!/youtu\.?be|youtube\.com|music\.youtube/i.test(text)) return;
+  lastClip = text;
+  $("#clip-url").textContent = text;
+  $("#clip-banner").classList.remove("hidden");
+}
+function hideClip() { $("#clip-banner").classList.add("hidden"); }
+window.addEventListener("focus", checkClipboard);
+$("#clip-use").addEventListener("click", () => { urlInput.value = lastClip; hideClip(); analyze(); });
+$("#clip-dismiss").addEventListener("click", hideClip);
+
+// ---------------------------------------------------------------------------
+// Rendu de l'aperçu
+// ---------------------------------------------------------------------------
+const preview = $("#preview");
+
+function renderPreviewLoading() {
+  preview.className = "preview filled";
+  preview.innerHTML = `
+    <div class="skeleton">
+      <div class="sk" style="width:220px;aspect-ratio:16/9;border-radius:12px"></div>
+      <div style="flex:1;display:flex;flex-direction:column;gap:10px;padding-top:4px">
+        <div class="sk" style="height:18px;width:85%"></div>
+        <div class="sk" style="height:18px;width:60%"></div>
+        <div class="sk" style="height:13px;width:35%;margin-top:6px"></div>
+      </div>
+    </div>`;
+}
+
+// Traduit les erreurs fréquentes de yt-dlp. `login` : la connexion peut aider.
+function explain(msg) {
+  const m = String(msg || "");
+  if (/SESSION_REQUISE/.test(m)) return { text: "Votre session YouTube n'est plus active. Reconnectez-vous pour continuer.", login: true };
+  if (/not a bot/i.test(m)) {
+    return settings.cookiesBrowser
+      ? { text: "YouTube bloque encore votre connexion internet malgré la session choisie. Reconnectez-vous, coupez votre VPN si vous en avez un, ou réessayez plus tard.", login: true }
+      : { text: "YouTube demande de se connecter pour vérifier que vous n'êtes pas un robot. Connectez-vous, puis l'app réessaiera toute seule. Couper un VPN ou attendre quelques heures peut aussi suffire.", login: true };
+  }
+  if (/DPAPI|cookie database|failed to decrypt/i.test(m)) return { text: "Windows empêche de lire la session de ce navigateur. Connectez-vous plutôt directement dans l'app.", login: true };
+  if (/confirm your age|age.restricted/i.test(m)) return { text: "Cette vidéo a une limite d'âge : YouTube demande un compte connecté.", login: true };
+  if (/private video/i.test(m)) return { text: "Cette vidéo est privée : il faut un compte qui y a accès.", login: true };
+  return { text: m, login: false };
+}
+
+// ---------------------------------------------------------------------------
+// Session YouTube
+// ---------------------------------------------------------------------------
+const BROWSERS = { firefox: "Firefox", zen: "Zen", librewolf: "LibreWolf", floorp: "Floorp", waterfox: "Waterfox", chrome: "Chrome", edge: "Edge", brave: "Brave", vivaldi: "Vivaldi", opera: "Opera" };
+const CHROMIUM = ["chrome", "edge", "brave", "vivaldi", "opera"];
+let loggedIn = false;
+
+function renderSession(browsers) {
+  if (browsers) renderSession.list = browsers;
+  const list = renderSession.list || [];
+  const opts = [["", "Aucune"], ["app", loggedIn ? "Compte connecté dans l'app" : "Compte de l'app (à connecter)"],
+    ...list.map((b) => [b, (BROWSERS[b] || b) + (CHROMIUM.includes(b) ? " (souvent bloqué par Windows)" : "")])];
+  if (renderSession.list && !opts.some(([v]) => v === settings.cookiesBrowser)) { settings.cookiesBrowser = ""; save(); }
+  const sel = $("#opt-cookies");
+  sel.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
+  sel.value = settings.cookiesBrowser;
+  $("#btn-account").textContent = loggedIn ? "YouTube : se déconnecter" : "Se connecter à YouTube";
+}
+
+async function refreshAccount() {
+  loggedIn = !!(await invoke("youtube_status"));
+  renderSession();
+}
+
+const askLogin = () => $("#login-modal").classList.remove("hidden");
+$("#login-cancel").addEventListener("click", () => $("#login-modal").classList.add("hidden"));
+$("#login-go").addEventListener("click", async () => {
+  $("#login-modal").classList.add("hidden");
+  let ok = false;
+  try { ok = await invoke("youtube_login"); } catch (err) { toast(String(err), "err"); return; }
+  if (ok) { settings.cookiesBrowser = "app"; save(); }
+  await refreshAccount();
+  if (!ok) { toast("Connexion annulée."); return; }
+  toast("Connecté à YouTube.", "ok");
+  for (const j of jobs.values()) if (j.status === "error" && explain(j.message).login) retryJob(j);
+  pump();
+  if (!info && isUrl(urlInput.value)) analyze();
+});
+$("#btn-account").addEventListener("click", async () => {
+  if (!loggedIn) { askLogin(); return; }
+  try { await invoke("youtube_logout"); } catch (err) { toast(String(err), "err"); return; }
+  if (settings.cookiesBrowser === "app") { settings.cookiesBrowser = ""; save(); }
+  await refreshAccount();
+  toast("Déconnecté de YouTube.");
+});
+document.addEventListener("click", (e) => { if (e.target.closest("[data-login]")) askLogin(); });
+
+function retryJob(j) {
+  j.req.cookiesBrowser = settings.cookiesBrowser;
+  Object.assign(j, { status: "queued", percent: 0, message: null, stream: 0 });
+  renderJob(j);
+}
+
+function renderPreviewError(msg) {
+  const ex = explain(msg);
+  preview.className = "preview";
+  preview.innerHTML = `
+    <div class="empty-state">
+      <div class="empty-art" style="background:rgba(248,113,113,.1)"><svg class="err-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h0"/></svg></div>
+      <p><b>Impossible d'analyser ce lien</b></p>
+      <p class="muted" style="max-width:460px;user-select:text">${esc(ex.text)}</p>
+      ${ex.login ? `<div class="login-actions"><button class="btn primary small" data-login>Se connecter à YouTube</button></div>` : ""}
+    </div>`;
+}
+
+function renderPreview() {
+  if (!info) return;
+  preview.className = "preview filled";
+  if (info.kind === "video") {
+    const top = info.heights[0];
+    const tags = [];
+    if (top) tags.push(`<span class="tag hl">Jusqu'à ${top >= 2160 ? "4K" : top + "p"}</span>`);
+    if (info.filesize) tags.push(`<span class="tag">~${fmtBytes(info.filesize)}</span>`);
+    preview.innerHTML = `
+      <div class="video-card">
+        <div class="thumb" style="background-image:url('${esc(info.thumbnail || "")}')">
+          ${info.duration ? `<span class="dur">${fmtDur(info.duration)}</span>` : ""}
+        </div>
+        <div class="vinfo">
+          <h3 title="${esc(info.title)}">${esc(info.title)}</h3>
+          <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}${info.duration ? `<span>${fmtDur(info.duration)}</span>` : ""}</div>
+          <div class="tags">${tags.join("")}</div>
+        </div>
+      </div>`;
+  } else {
+    const total = info.entries.reduce((a, e) => a + (e.duration || 0), 0);
+    preview.innerHTML = `
+      <div class="playlist">
+        <div class="pl-head">
+          <div class="thumb" style="background-image:url('${esc(info.thumbnail || "")}')"><div class="badge">${info.entries.length}<br><small>vidéos</small></div></div>
+          <div class="vinfo">
+            <h3 title="${esc(info.title)}">${esc(info.title)}</h3>
+            <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span>${info.entries.length} vidéos</span>${total ? `<span>${fmtDur(total)} au total</span>` : ""}</div>
+          </div>
+        </div>
+        <div class="pl-tools">
+          <span class="sel-count" id="sel-count"></span>
+          <input type="search" id="pl-filter" placeholder="Filtrer…" />
+          <button class="btn ghost small" id="sel-all">Tout</button>
+          <button class="btn ghost small" id="sel-none">Aucun</button>
+          <button class="btn ghost small" id="sel-invert">Inverser</button>
+        </div>
+        <div class="pl-list" id="pl-list"></div>
+        <div class="pl-opts">
+          <label class="toggle"><input type="checkbox" id="pl-sub" ${settings.plSubfolder ? "checked" : ""}/><span class="track"><span class="knob"></span></span><span>Dossier dédié<small>Au nom de la playlist</small></span></label>
+          <label class="toggle"><input type="checkbox" id="pl-num" ${settings.plNumber ? "checked" : ""}/><span class="track"><span class="knob"></span></span><span>Numéroter<small>001 - Titre…</small></span></label>
+        </div>
+      </div>`;
+    renderPlaylistItems();
+    $("#pl-filter").addEventListener("input", (e) => { filter = e.target.value.toLowerCase(); renderPlaylistItems(); });
+    const visible = () => info.entries.map((e, i) => i).filter((i) => !filter || info.entries[i].title.toLowerCase().includes(filter));
+    $("#sel-all").onclick = () => { visible().forEach((i) => selected.add(i)); renderPlaylistItems(); };
+    $("#sel-none").onclick = () => { visible().forEach((i) => selected.delete(i)); renderPlaylistItems(); };
+    $("#sel-invert").onclick = () => { visible().forEach((i) => (selected.has(i) ? selected.delete(i) : selected.add(i))); renderPlaylistItems(); };
+    $("#pl-sub").onchange = (e) => { settings.plSubfolder = e.target.checked; save(); };
+    $("#pl-num").onchange = (e) => { settings.plNumber = e.target.checked; save(); };
+  }
+}
+
+function renderPlaylistItems() {
+  const list = $("#pl-list");
+  if (!list) return;
+  const html = [];
+  info.entries.forEach((e, i) => {
+    if (filter && !e.title.toLowerCase().includes(filter)) return;
+    const on = selected.has(i);
+    html.push(`
+      <div class="pl-item ${on ? "" : "off"}" data-i="${i}">
+        <input type="checkbox" class="check" ${on ? "checked" : ""} tabindex="-1"/>
+        <span class="idx">${i + 1}</span>
+        <span class="mini" style="background-image:url('${esc(e.thumbnail || "")}')"></span>
+        <span class="t" title="${esc(e.title)}">${esc(e.title)}</span>
+        <span class="d">${fmtDur(e.duration)}</span>
+      </div>`);
+  });
+  list.innerHTML = html.join("") || `<p class="muted" style="padding:14px;text-align:center">Aucun résultat</p>`;
+  $("#sel-count").textContent = `${selected.size} / ${info.entries.length} sélectionnées`;
+  updateDownloadBtn();
+}
+
+preview.addEventListener("click", (e) => {
+  const item = e.target.closest(".pl-item");
+  if (!item) return;
+  const i = +item.dataset.i;
+  selected.has(i) ? selected.delete(i) : selected.add(i);
+  renderPlaylistItems();
+});
+
+// ---------------------------------------------------------------------------
+// Réglages : liaison avec l'interface
+// ---------------------------------------------------------------------------
+function bindChips(id, key, after) {
+  const box = $(id);
+  const paint = () => $$("button", box).forEach((b) => b.classList.toggle("active", b.dataset.v === String(settings[key])));
+  box.addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b || b.disabled) return;
+    settings[key] = b.dataset.v; save(); paint(); after && after();
+  });
+  paint();
+}
+function bindToggle(id, key, after) {
+  const el = $(id); el.checked = !!settings[key];
+  el.addEventListener("change", () => { settings[key] = el.checked; save(); after && after(); });
+}
+function bindInput(id, key, num) {
+  const el = $(id); el.value = settings[key] ?? "";
+  el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () => { settings[key] = num ? +el.value : el.value; save(); if (key === "parallel") pump(); });
+}
+
+function setMode(m) {
+  settings.mode = m; save();
+  $("#mode-seg").classList.toggle("audio", m === "audio");
+  $$("#mode-seg button").forEach((b) => b.classList.toggle("active", b.dataset.mode === m));
+  $("#video-opts").classList.toggle("hidden", m !== "video");
+  $("#audio-opts").classList.toggle("hidden", m !== "audio");
+  updateAvailability(); updateDownloadBtn();
+}
+$$("#mode-seg button").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+
+function updateAvailability() {
+  // Qualités vidéo réellement disponibles (vidéo seule analysée)
+  const hs = info && info.kind === "video" ? info.heights : null;
+  $$("#quality-chips button").forEach((b) => {
+    const v = b.dataset.v;
+    const na = hs && hs.length && v !== "best" && !hs.some((h) => h >= +v * 0.9);
+    b.classList.toggle("na", !!na);
+    b.title = na ? "Pas disponible pour cette vidéo : la meilleure qualité inférieure sera prise" : "";
+  });
+  // Débit inutile en sans-perte
+  const lossless = ["flac", "wav"].includes(settings.audioFormat);
+  $("#aq-chips").closest(".field").classList.toggle("disabled", lossless);
+  // Sous-titres : vidéo uniquement
+  $("#opt-subs").closest(".toggle").style.opacity = settings.mode === "audio" ? ".4" : "";
+  $("#sublangs-field").classList.toggle("disabled", !settings.subtitles || settings.mode === "audio");
+  // Extrait : seulement pour une vidéo seule
+  $("#section-field").classList.toggle("disabled", !!(info && info.kind === "playlist"));
+}
+
+function renderDest() {
+  const el = $("#dest-path");
+  el.textContent = settings.dest || "—";
+  el.title = settings.dest || "";
+}
+$("#btn-browse").addEventListener("click", async () => {
+  const p = await invoke("pick_folder", { start: settings.dest || null });
+  if (p) { settings.dest = p; save(); renderDest(); }
+});
+$("#btn-open-dest").addEventListener("click", () => settings.dest && invoke("open_path", { path: settings.dest, select: false }));
+
+// ---------------------------------------------------------------------------
+// Création des téléchargements
+// ---------------------------------------------------------------------------
+function updateDownloadBtn() {
+  const btn = $("#btn-download"), lbl = $("#download-label");
+  if (!info) { btn.disabled = true; lbl.textContent = "Télécharger"; return; }
+  const what = settings.mode === "audio" ? "l'audio" : "la vidéo";
+  if (info.kind === "video") { btn.disabled = false; lbl.textContent = `Télécharger ${what}`; return; }
+  const n = selected.size;
+  btn.disabled = n === 0;
+  lbl.textContent = n ? `Télécharger ${n} ${settings.mode === "audio" ? "piste" : "vidéo"}${n > 1 ? "s" : ""}` : "Sélectionnez au moins une vidéo";
+}
+
+function describe() {
+  if (settings.mode === "audio") {
+    const f = settings.audioFormat === "best" ? "Audio original" : settings.audioFormat.toUpperCase();
+    const q = ["flac", "wav"].includes(settings.audioFormat) ? "" : settings.audioQuality === "0" ? " · meilleure qualité" : ` · ${settings.audioQuality} kb/s`;
+    return f + q;
+  }
+  const q = settings.quality === "best" ? "Meilleure qualité" : settings.quality === "2160" ? "4K" : settings.quality + "p";
+  return `${settings.container.toUpperCase()} · ${q}`;
+}
+
+function baseRequest() {
+  return {
+    dest: settings.dest, mode: settings.mode, quality: settings.quality, container: settings.container,
+    compat: settings.compat, audioFormat: settings.audioFormat, audioQuality: settings.audioQuality,
+    template: settings.template, embedThumbnail: settings.embedThumbnail, embedMetadata: settings.embedMetadata,
+    embedChapters: settings.embedChapters, subtitles: settings.subtitles, subLangs: settings.subLangs,
+    sponsorblock: settings.sponsorblock, cookiesBrowser: settings.cookiesBrowser, rateLimit: settings.rateLimit,
+    fragments: +settings.fragments || 1, keepMtime: settings.keepMtime,
+    sectionStart: "", sectionEnd: "", subfolder: null, index: null,
+  };
+}
+
+$("#btn-download").addEventListener("click", () => {
+  if (!info) return;
+  if (!settings.dest) { toast("Choisissez d'abord un dossier de destination.", "err"); return; }
+  const base = baseRequest();
+  const label = describe();
+  const add = [];
+  if (info.kind === "video") {
+    add.push({ title: info.title, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: $("#opt-start").value.trim(), sectionEnd: $("#opt-end").value.trim() } });
+  } else {
+    [...selected].sort((a, b) => a - b).forEach((i) => {
+      const e = info.entries[i];
+      add.push({
+        title: e.title, thumb: e.thumbnail,
+        req: { ...base, url: e.url, subfolder: settings.plSubfolder ? info.title : null, index: settings.plNumber ? i + 1 : null },
+      });
+    });
+  }
+  add.forEach((a) => {
+    const id = uid();
+    jobs.set(id, { id, title: a.title, thumb: a.thumb, label, mode: settings.mode, status: "queued", percent: 0, req: { ...a.req, id } });
+  });
+  toast(add.length > 1 ? `${add.length} téléchargements ajoutés à la file` : "Ajouté à la file d'attente", "ok");
+  renderQueue(); pump();
+});
+
+// ---------------------------------------------------------------------------
+// File d'attente
+// ---------------------------------------------------------------------------
+const ACTIVE = ["starting", "downloading", "processing"];
+
+function pump() {
+  const max = +settings.parallel || 1;
+  let running = [...jobs.values()].filter((j) => ACTIVE.includes(j.status)).length;
+  for (const j of jobs.values()) {
+    if (running >= max) break;
+    if (j.status !== "queued") continue;
+    j.status = "starting"; running++;
+    invoke("start_download", { job: j.req }).catch((err) => {
+      j.status = "error"; j.message = String(err); renderJob(j); updateStats(); pump();
+    });
+    renderJob(j);
+  }
+  updateStats();
+}
+
+listen("dl-progress", (ev) => {
+  const p = ev.payload;
+  const j = jobs.get(p.id);
+  if (!j) return;
+  const wasActive = ACTIVE.includes(j.status);
+  Object.assign(j, {
+    status: p.status, speed: p.speed, eta: p.eta, downloaded: p.downloaded, total: p.total,
+    stream: p.stream, stage: p.stage, file: p.file || j.file, message: p.message,
+  });
+  if (p.percent != null) j.percent = p.percent;
+  if (p.title && (!j.title || j.title === j.req.url)) j.title = p.title;
+  renderJob(j);
+  if (wasActive && !ACTIVE.includes(j.status)) {
+    if (j.status === "done") notifyDone(j);
+    pump();
+  }
+  updateStats();
+});
+
+function notifyDone(j) {
+  const anyLeft = [...jobs.values()].some((x) => x.status === "queued" || ACTIVE.includes(x.status));
+  if (!anyLeft) {
+    const n = [...jobs.values()].filter((x) => x.status === "done").length;
+    toast(n > 1 ? "Tous les téléchargements sont terminés ✓" : `Terminé : ${j.title}`, "ok");
+  }
+}
+
+function statusText(j) {
+  switch (j.status) {
+    case "queued": return "En attente";
+    case "starting": return "Préparation…";
+    case "downloading": {
+      const part = j.mode === "video" && j.stream > 1 ? " (audio)" : "";
+      return j.percent != null ? `${j.percent.toFixed(1)} %${part}` : `Téléchargement${part}…`;
+    }
+    case "processing": return j.stage || "Traitement…";
+    case "done": return "Terminé";
+    case "error": return "Erreur";
+    case "cancelled": return "Annulé";
+    default: return j.status;
+  }
+}
+
+function jobHtml(j) {
+  const actions = [];
+  if (j.status === "done" && j.file) {
+    actions.push(`<button class="icon-btn" data-act="play" title="Ouvrir le fichier">${ICON.play}</button>`);
+    actions.push(`<button class="icon-btn" data-act="reveal" title="Afficher dans le dossier">${ICON.folder}</button>`);
+  }
+  if (j.status === "error" || j.status === "cancelled") actions.push(`<button class="icon-btn" data-act="retry" title="Réessayer">${ICON.retry}</button>`);
+  if (j.status === "queued" || ACTIVE.includes(j.status)) actions.push(`<button class="icon-btn danger" data-act="cancel" title="Annuler">${ICON.x}</button>`);
+  else actions.push(`<button class="icon-btn danger" data-act="remove" title="Retirer de la liste">${ICON.trash}</button>`);
+
+  let right = "";
+  if (j.status === "downloading") {
+    const size = j.total ? `${fmtBytes(j.downloaded)} / ${fmtBytes(j.total)}` : fmtBytes(j.downloaded);
+    right = [fmtSpeed(j.speed), j.eta != null ? `${fmtEta(j.eta)} restantes` : "", size].filter(Boolean).join(" · ");
+  } else if (j.status === "done" && j.total) right = fmtBytes(j.total);
+
+  const pct = j.status === "done" ? 100 : j.status === "processing" ? 100 : j.percent || 0;
+  return `
+    <div class="jthumb" style="background-image:url('${esc(j.thumb || "")}')"><span class="ico">${j.mode === "audio" ? ICON.audio : ICON.video}</span></div>
+    <div class="jbody">
+      <div class="jtop"><span class="jtitle" title="${esc(j.title)}">${esc(j.title || j.req.url)}</span><span class="jactions">${actions.join("")}</span></div>
+      <div class="bar"><span style="width:${pct}%"></span></div>
+      <div class="jsub"><span class="st">${esc(statusText(j))}</span><span>${esc(j.label)}</span><span class="sp">${esc(right)}</span></div>
+      ${j.status === "error" && j.message ? `<div class="err">${esc(explain(j.message).text)}${explain(j.message).login ? `<br><button class="btn small" data-login>Se connecter à YouTube</button>` : ""}</div>` : ""}
+    </div>`;
+}
+
+function renderJob(j) {
+  let el = document.getElementById(`job-${j.id}`);
+  if (!el) {
+    el = document.createElement("div");
+    el.id = `job-${j.id}`;
+    el.dataset.id = j.id;
+    $("#queue-list").appendChild(el);
+  }
+  el.className = `job ${j.status}`;
+  // Mise à jour légère pendant le téléchargement (garde la transition de la barre)
+  const bar = $(".bar span", el);
+  if (bar && el.dataset.status === j.status && j.status === "downloading") {
+    bar.style.width = `${j.percent || 0}%`;
+    $(".st", el).textContent = statusText(j);
+    const size = j.total ? `${fmtBytes(j.downloaded)} / ${fmtBytes(j.total)}` : fmtBytes(j.downloaded);
+    $(".sp", el).textContent = [fmtSpeed(j.speed), j.eta != null ? `${fmtEta(j.eta)} restantes` : "", size].filter(Boolean).join(" · ");
+    $(".jtitle", el).textContent = j.title || j.req.url;
+  } else {
+    el.innerHTML = jobHtml(j);
+  }
+  el.dataset.status = j.status;
+}
+
+function renderQueue() {
+  const list = $("#queue-list");
+  if (!jobs.size) {
+    list.innerHTML = `<div class="queue-empty"><svg viewBox="0 0 64 64"><path d="M32 10v28m0 0-10-10m10 10 10-10"/><path d="M12 44v6a4 4 0 0 0 4 4h32a4 4 0 0 0 4-4v-6"/></svg><p>Vos téléchargements apparaîtront ici.</p></div>`;
+  } else {
+    $(".queue-empty", list)?.remove();
+    jobs.forEach(renderJob);
+  }
+  updateStats();
+}
+
+function updateStats() {
+  const all = [...jobs.values()];
+  const c = (s) => all.filter((j) => (Array.isArray(s) ? s.includes(j.status) : j.status === s)).length;
+  const active = c(ACTIVE), queued = c("queued"), done = c("done"), err = c("error");
+  const parts = [];
+  if (active) parts.push(`${active} en cours`);
+  if (queued) parts.push(`${queued} en attente`);
+  if (done) parts.push(`${done} terminé${done > 1 ? "s" : ""}`);
+  if (err) parts.push(`${err} en erreur`);
+  $("#queue-stats").textContent = parts.join(" · ") || "Aucun téléchargement";
+
+  // Progression globale quand plusieurs téléchargements
+  const batch = all.filter((j) => j.status !== "cancelled");
+  const show = batch.length > 1 && (active || queued);
+  $("#overall").classList.toggle("hidden", !show);
+  if (show) {
+    const sum = batch.reduce((a, j) => a + (["done", "error"].includes(j.status) ? 100 : j.status === "processing" ? 99 : j.percent || 0), 0);
+    const pct = sum / batch.length;
+    $("#overall-bar").style.width = `${pct}%`;
+    $("#overall-txt").textContent = `${c(["done", "error"])} / ${batch.length} · ${pct.toFixed(0)} %`;
+  }
+  document.title = active ? `(${active}) YoutubeDL Studio` : "YoutubeDL Studio";
+}
+
+$("#queue-list").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-act]");
+  if (!b) return;
+  const j = jobs.get(b.closest(".job").dataset.id);
+  if (!j) return;
+  switch (b.dataset.act) {
+    case "cancel":
+      if (j.status === "queued") { j.status = "cancelled"; renderJob(j); updateStats(); }
+      else invoke("cancel_download", { id: j.id });
+      break;
+    case "retry":
+      retryJob(j); pump();
+      break;
+    case "remove":
+      jobs.delete(j.id); document.getElementById(`job-${j.id}`)?.remove(); renderQueue();
+      break;
+    case "play": invoke("open_path", { path: j.file, select: false }); break;
+    case "reveal": invoke("open_path", { path: j.file, select: true }); break;
+  }
+});
+
+$("#btn-clear").addEventListener("click", () => {
+  for (const [id, j] of jobs) if (["done", "cancelled", "error"].includes(j.status)) { jobs.delete(id); document.getElementById(`job-${id}`)?.remove(); }
+  renderQueue();
+});
+$("#btn-cancel-all").addEventListener("click", () => {
+  for (const j of jobs.values()) {
+    if (j.status === "queued") { j.status = "cancelled"; renderJob(j); }
+    else if (ACTIVE.includes(j.status)) invoke("cancel_download", { id: j.id });
+  }
+  updateStats();
+});
+
+// ---------------------------------------------------------------------------
+// Initialisation
+// ---------------------------------------------------------------------------
+bindChips("#quality-chips", "quality", updateDownloadBtn);
+bindChips("#container-chips", "container");
+bindChips("#afmt-chips", "audioFormat", updateAvailability);
+bindChips("#aq-chips", "audioQuality");
+bindToggle("#opt-compat", "compat");
+bindToggle("#opt-thumb", "embedThumbnail");
+bindToggle("#opt-meta", "embedMetadata");
+bindToggle("#opt-chapters", "embedChapters");
+bindToggle("#opt-sponsor", "sponsorblock");
+bindToggle("#opt-subs", "subtitles", updateAvailability);
+bindToggle("#opt-mtime", "keepMtime");
+bindInput("#opt-sublangs", "subLangs");
+bindInput("#opt-template", "template");
+bindInput("#opt-cookies", "cookiesBrowser");
+bindInput("#opt-rate", "rateLimit");
+bindInput("#opt-frag", "fragments", true);
+bindInput("#opt-parallel", "parallel", true);
+setMode(settings.mode);
+renderDest();
+refreshAccount().catch(() => {});
+refreshTools().catch((e) => toast(String(e), "err"));
+window.addEventListener("beforeunload", (e) => {
+  if ([...jobs.values()].some((j) => ACTIVE.includes(j.status))) { e.preventDefault(); e.returnValue = ""; }
+});
+urlInput.focus();
+
+// ---------------------------------------------------------------------------
+// Simulation pour l'aperçu hors Tauri
+// ---------------------------------------------------------------------------
+function mockInvoke(cmd, args) {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  switch (cmd) {
+    case "check_tools": return Promise.resolve({ ytdlp: "2026.12.12", ffmpeg: "8.1-full_build", jsRuntime: "node", missing: [], defaultDir: "C:\\Users\\vous\\Downloads" });
+    case "analyze": return wait(700).then(() => (/list=/.test(args.url)
+      ? { kind: "playlist", title: "Ma playlist de démo", uploader: "Une chaîne", thumbnail: "", url: args.url, heights: [], entries: Array.from({ length: 12 }, (_, i) => ({ url: "x" + i, title: `Morceau numéro ${i + 1}`, duration: 180 + i * 7, thumbnail: "" })) }
+      : { kind: "video", title: "Une vidéo de démonstration avec un titre assez long pour tester", uploader: "Une chaîne", duration: 754, thumbnail: "", url: args.url, heights: [1080, 720, 480, 360], filesize: 123456789, entries: [] }));
+    case "start_download": {
+      const id = args.job.id; let p = 0;
+      const tick = setInterval(() => {
+        p += 7 + Math.random() * 10;
+        const ev = p < 100
+          ? { id, status: "downloading", percent: p, downloaded: p * 1e6, total: 1e8, speed: 4.2e6, eta: (100 - p) / 4, stream: 1 }
+          : { id, status: "done", percent: 100, total: 1e8, file: "C:\\demo.mp4" };
+        mockEmit(ev);
+        if (p >= 100) clearInterval(tick);
+      }, 400);
+      return Promise.resolve();
+    }
+    default: return Promise.resolve(null);
+  }
+}
+function mockEmit(payload) {
+  mockEmit.handler && mockEmit.handler({ payload });
+}

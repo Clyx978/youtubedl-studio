@@ -1,0 +1,50 @@
+# YoutubeDL Studio
+
+Application de bureau (Rust + Tauri) pour télécharger des vidéos et de l'audio YouTube en local, avec **yt-dlp**.
+
+## Installer
+
+Lancez **`YoutubeDL Studio - Setup.exe`** (2,5 Mo). Rien d'autre n'est à installer à la main, et pas besoin des droits administrateur : l'app s'installe pour l'utilisateur courant.
+
+- L'installateur ajoute l'app dans le menu Démarrer et dans « Applications installées » (désinstallation propre).
+- WebView2 est installé automatiquement s'il manque (il est déjà présent sur Windows 11).
+- **Au premier lancement**, l'app télécharge ses composants (~190 Mo, une seule fois) dans `%LOCALAPPDATA%\local.youtubedl.studio\bin` :
+  - **yt-dlp** : le moteur de téléchargement
+  - **FFmpeg** : fusion audio/vidéo, conversion, découpage
+  - **Deno** : runtime JavaScript exigé par YouTube
+
+Internet est nécessaire, pour ce premier lancement comme pour télécharger. Le bouton **Mettre à jour** met yt-dlp à jour : utilisez-le si YouTube casse quelque chose.
+
+Si un composant est supprimé, l'app le retélécharge au démarrage suivant. Pour tout effacer, désinstallez puis supprimez le dossier `%LOCALAPPDATA%\local.youtubedl.studio`.
+
+## Mettre à jour l'app
+
+Lancez le nouveau Setup : si l'app est déjà installée, il la remplace sur place puis la relance, sans question. Les réglages et les composants sont conservés. Terminez vos téléchargements avant : l'app est fermée pendant la mise à jour.
+
+## « Connectez-vous pour confirmer que vous n'êtes pas un robot »
+
+YouTube affiche ce message quand il se méfie de votre connexion internet. Cliquez sur **Se connecter à YouTube** : la page officielle de Google s'ouvre dans une fenêtre de l'app, qui ne voit pas le mot de passe. La session reste sur ce PC et s'efface avec **YouTube : se déconnecter**. Vous pouvez aussi choisir un navigateur déjà connecté dans Options avancées > Session YouTube (Firefox et Zen sont les plus fiables).
+
+Les téléchargements sont alors liés à ce compte, que YouTube peut limiter ou suspendre en cas d'abus : préférez un compte secondaire. Se connecter débloque la plupart des cas, mais YouTube peut toujours refuser une connexion (VPN, trop de demandes).
+
+## Fonctions
+
+- Lien vers une vidéo, une playlist ou une chaîne. Ctrl+V n'importe où colle et analyse le lien. Un lien YouTube copié est détecté quand vous revenez dans l'app.
+- Aperçu : miniature, durée, chaîne, qualité maximale disponible.
+- Playlist : liste avec cases à cocher, filtre, Tout / Aucun / Inverser, dossier dédié et numérotation (`001 - Titre`).
+- **Vidéo** : qualité de 360p à 4K, format MP4 / MKV / WEBM, mode « Compatibilité maximale » (H.264/AAC).
+- **Audio** : MP3, M4A, OPUS, FLAC, WAV ou original, débit de 128 à 320 kb/s.
+- Options avancées : miniature et métadonnées intégrées, chapitres, sous-titres (langues au choix), suppression des sponsors (SponsorBlock), date d'origine, modèle de nom de fichier, session YouTube (vidéos privées ou avec limite d'âge), limite de vitesse, fragments parallèles, nombre de téléchargements simultanés, extrait (début → fin).
+- File d'attente : progression, vitesse, temps restant, annulation, réessai, ouverture du fichier ou du dossier, progression globale.
+- Bouton « Mettre à jour » pour yt-dlp (à utiliser si YouTube casse quelque chose).
+- Les réglages sont mémorisés.
+
+## Recompiler
+
+Il faut Rust et tauri-cli (`cargo install tauri-cli --version "^2"`).
+
+```powershell
+cargo tauri build
+```
+
+L'installateur est créé dans `target\release\bundle\nsis\`. Le code est dans `src\main.rs` (backend Rust) et `ui\` (interface HTML/CSS/JS).

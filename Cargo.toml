@@ -1,0 +1,24 @@
+[package]
+name = "youtubedl-studio"
+version = "1.1.0"
+edition = "2021"
+description = "Téléchargeur YouTube local basé sur yt-dlp"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["custom-protocol"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+dirs = "6"
+arboard = "3"
+ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

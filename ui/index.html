@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YoutubeDL Studio</title>
+  <link rel="stylesheet" href="style.css?v=4" />
+</head>
+<body>
+  <div class="bg-glow"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 24 24"><path d="M12 4v10m0 0-4-4m4 4 4-4M6 19h12" /></svg>
+      </div>
+      <div>
+        <h1>YoutubeDL <span>Studio</span></h1>
+        <p>Vidéos et musique, en local, sans pub.</p>
+      </div>
+    </div>
+    <div class="tools">
+      <span class="pill" id="pill-ytdlp"><i></i>yt-dlp…</span>
+      <span class="pill" id="pill-ffmpeg"><i></i>ffmpeg…</span>
+      <span class="pill" id="pill-js"><i></i>JS…</span>
+      <button class="btn small" id="btn-account">Se connecter à YouTube</button>
+      <button class="btn ghost small" id="btn-update" title="Mettre à jour yt-dlp">
+        <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" /></svg>
+        Mettre à jour
+      </button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ================= Colonne gauche : nouveau téléchargement ================= -->
+    <section class="panel compose">
+      <div class="clip-banner hidden" id="clip-banner">
+        <svg viewBox="0 0 24 24"><path d="M9 4h6v3H9zM7 6H5v15h14V6h-2" /></svg>
+        <span>Lien détecté dans le presse-papiers : <b id="clip-url"></b></span>
+        <button class="btn small" id="clip-use">Utiliser</button>
+        <button class="icon-btn" id="clip-dismiss" title="Ignorer">✕</button>
+      </div>
+
+      <div class="url-bar">
+        <svg class="url-icon" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1" /></svg>
+        <input id="url" type="text" spellcheck="false" autocomplete="off"
+               placeholder="Collez un lien YouTube : vidéo, playlist ou chaîne…" />
+        <button class="icon-btn" id="btn-paste" title="Coller (Ctrl+V)">
+          <svg viewBox="0 0 24 24"><path d="M9 4h6v3H9zM7 6H5v15h14V6h-2" /></svg>
+        </button>
+        <button class="btn primary" id="btn-analyze">
+          <span class="lbl">Analyser</span><span class="spinner"></span>
+        </button>
+      </div>
+
+      <!-- Aperçu -->
+      <div id="preview" class="preview empty">
+        <div class="empty-state">
+          <div class="empty-art">
+            <svg viewBox="0 0 64 64"><rect x="6" y="12" width="52" height="36" rx="9" /><path d="M27 22v16l13-8z" /></svg>
+          </div>
+          <p><b>Collez un lien pour commencer</b></p>
+          <p class="muted">Astuce : appuyez sur <kbd>Ctrl</kbd>+<kbd>V</kbd> n'importe où dans l'app.</p>
+        </div>
+      </div>
+
+      <!-- Réglages -->
+      <div class="settings">
+        <div class="seg" id="mode-seg">
+          <button data-mode="video" class="active">
+            <svg viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2" /><path d="m16 10 5-3v10l-5-3" /></svg>
+            Vidéo
+          </button>
+          <button data-mode="audio">
+            <svg viewBox="0 0 24 24"><path d="M9 18V5l11-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="17" cy="16" r="3" /></svg>
+            Audio seulement
+          </button>
+          <span class="seg-thumb"></span>
+        </div>
+
+        <div id="video-opts">
+          <div class="field">
+            <label>Qualité</label>
+            <div class="chips" id="quality-chips">
+              <button data-v="best">Meilleure</button>
+              <button data-v="2160">4K</button>
+              <button data-v="1440">1440p</button>
+              <button data-v="1080">1080p</button>
+              <button data-v="720">720p</button>
+              <button data-v="480">480p</button>
+              <button data-v="360">360p</button>
+            </div>
+          </div>
+          <div class="field row2">
+            <div>
+              <label>Format</label>
+              <div class="chips" id="container-chips">
+                <button data-v="mp4">MP4</button>
+                <button data-v="mkv">MKV</button>
+                <button data-v="webm">WEBM</button>
+              </div>
+            </div>
+            <label class="toggle" title="Préfère H.264 + AAC : lisible partout (TV, téléphone, montage). Désactivez pour la meilleure qualité possible (AV1/VP9).">
+              <input type="checkbox" id="opt-compat" />
+              <span class="track"><span class="knob"></span></span>
+              <span>Compatibilité maximale<small>H.264 / AAC, lisible partout</small></span>
+            </label>
+          </div>
+        </div>
+
+        <div id="audio-opts" class="hidden">
+          <div class="field">
+            <label>Format audio</label>
+            <div class="chips" id="afmt-chips">
+              <button data-v="mp3">MP3</button>
+              <button data-v="m4a">M4A</button>
+              <button data-v="opus">OPUS</button>
+              <button data-v="flac">FLAC</button>
+              <button data-v="wav">WAV</button>
+              <button data-v="best">Original</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Qualité audio</label>
+            <div class="chips" id="aq-chips">
+              <button data-v="0">Meilleure</button>
+              <button data-v="320">320 kb/s</button>
+              <button data-v="256">256 kb/s</button>
+              <button data-v="192">192 kb/s</button>
+              <button data-v="128">128 kb/s</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Enregistrer dans</label>
+          <div class="dest">
+            <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+            <span id="dest-path" title="">—</span>
+            <button class="btn ghost small" id="btn-open-dest">Ouvrir</button>
+            <button class="btn small" id="btn-browse">Parcourir…</button>
+          </div>
+        </div>
+
+        <details class="advanced" id="advanced">
+          <summary>
+            <svg viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" /></svg>
+            Options avancées
+            <span class="chev">›</span>
+          </summary>
+          <div class="adv-grid">
+            <label class="toggle"><input type="checkbox" id="opt-thumb" /><span class="track"><span class="knob"></span></span><span>Intégrer la miniature<small>Pochette dans le fichier</small></span></label>
+            <label class="toggle"><input type="checkbox" id="opt-meta" /><span class="track"><span class="knob"></span></span><span>Métadonnées<small>Titre, artiste, date…</small></span></label>
+            <label class="toggle"><input type="checkbox" id="opt-chapters" /><span class="track"><span class="knob"></span></span><span>Chapitres<small>Si la vidéo en a</small></span></label>
+            <label class="toggle"><input type="checkbox" id="opt-sponsor" /><span class="track"><span class="knob"></span></span><span>Couper les sponsors<small>Via SponsorBlock</small></span></label>
+            <label class="toggle"><input type="checkbox" id="opt-subs" /><span class="track"><span class="knob"></span></span><span>Sous-titres<small>Intégrés à la vidéo</small></span></label>
+            <label class="toggle"><input type="checkbox" id="opt-mtime" /><span class="track"><span class="knob"></span></span><span>Date d'origine<small>Date du fichier = date de mise en ligne</small></span></label>
+
+            <div class="mini-field" id="sublangs-field">
+              <label>Langues des sous-titres</label>
+              <input type="text" id="opt-sublangs" placeholder="fr,en" />
+            </div>
+            <div class="mini-field">
+              <label>Nom des fichiers</label>
+              <select id="opt-template">
+                <option value="title">Titre</option>
+                <option value="title_id">Titre [id]</option>
+                <option value="channel_title">Chaîne - Titre</option>
+                <option value="date_title">Date - Titre</option>
+              </select>
+            </div>
+            <div class="mini-field">
+              <label>Session YouTube <i class="hint" title="Sert quand YouTube demande une connexion, ou pour les vidéos privées ou avec limite d'âge.">?</i></label>
+              <select id="opt-cookies"></select>
+            </div>
+            <div class="mini-field">
+              <label>Limite de vitesse</label>
+              <input type="text" id="opt-rate" placeholder="ex. 5M (vide = illimitée)" />
+            </div>
+            <div class="mini-field">
+              <label>Fragments en parallèle</label>
+              <select id="opt-frag">
+                <option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="8">8</option>
+              </select>
+            </div>
+            <div class="mini-field">
+              <label>Téléchargements simultanés</label>
+              <select id="opt-parallel">
+                <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
+              </select>
+            </div>
+            <div class="mini-field span2" id="section-field">
+              <label>Extrait seulement <i class="hint" title="Garde seulement une partie (coupée sans réencodage, au plus proche des images clés). Format 1:30 ou 1:02:03. Laissez vide pour tout garder.">?</i></label>
+              <div class="range">
+                <input type="text" id="opt-start" placeholder="Début (ex. 0:30)" />
+                <span>→</span>
+                <input type="text" id="opt-end" placeholder="Fin (ex. 2:15)" />
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <button class="btn primary big" id="btn-download" disabled>
+          <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14" /></svg>
+          <span id="download-label">Télécharger</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- ================= Colonne droite : file d'attente ================= -->
+    <section class="panel queue">
+      <div class="queue-head">
+        <div>
+          <h2>File d'attente</h2>
+          <p class="muted" id="queue-stats">Aucun téléchargement</p>
+        </div>
+        <div class="queue-actions">
+          <button class="btn ghost small" id="btn-cancel-all" title="Annuler tout ce qui est en cours ou en attente">Tout annuler</button>
+          <button class="btn ghost small" id="btn-clear" title="Retirer les téléchargements terminés">Nettoyer</button>
+        </div>
+      </div>
+      <div class="overall hidden" id="overall">
+        <div class="bar"><span id="overall-bar"></span></div>
+        <span id="overall-txt"></span>
+      </div>
+      <div class="queue-list" id="queue-list">
+        <div class="queue-empty">
+          <svg viewBox="0 0 64 64"><path d="M32 10v28m0 0-10-10m10 10 10-10" /><path d="M12 44v6a4 4 0 0 0 4 4h32a4 4 0 0 0 4-4v-6" /></svg>
+          <p>Vos téléchargements apparaîtront ici.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Installation des composants au premier lancement -->
+  <div class="setup hidden" id="setup">
+    <div class="setup-card">
+      <div class="logo big"><svg viewBox="0 0 24 24"><path d="M12 4v10m0 0-4-4m4 4 4-4M6 19h12" /></svg></div>
+      <h2>Bienvenue dans YoutubeDL Studio</h2>
+      <p class="muted">Dernière étape : l'app télécharge les composants dont elle a besoin. Ça ne se fait qu'une fois.</p>
+      <div class="setup-list" id="setup-list"></div>
+      <div class="setup-error hidden" id="setup-error"></div>
+      <button class="btn primary big hidden" id="setup-retry">Réessayer</button>
+    </div>
+  </div>
+
+  <!-- Connexion à YouTube -->
+  <div class="setup hidden" id="login-modal">
+    <div class="setup-card">
+      <h2>Se connecter à YouTube</h2>
+      <p class="muted">La page de connexion de Google va s'ouvrir. L'app ne voit pas votre mot de passe : elle garde seulement la session, sur ce PC.</p>
+      <p class="muted">Les téléchargements seront liés à ce compte, et YouTube peut le limiter ou le suspendre s'il y en a beaucoup. Un compte secondaire est conseillé.</p>
+      <div class="login-actions">
+        <button class="btn" id="login-cancel">Annuler</button>
+        <button class="btn primary" id="login-go">Continuer</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+  <script src="app.js?v=4"></script>
+</body>
+</html>
