@@ -28,10 +28,13 @@ const DEFAULTS = {
   audioFormat: "mp3", audioQuality: "0", dest: "",
   embedThumbnail: true, embedMetadata: true, embedChapters: true,
   subtitles: false, subLangs: "fr,en", sponsorblock: false, keepMtime: false,
-  template: "title", cookiesBrowser: "", rateLimit: "", fragments: 4, parallel: 2,
+  template: "title", cookiesBrowser: "auto", settingsVersion: 2, rateLimit: "", fragments: 4, parallel: 2,
   plSubfolder: true, plNumber: true,
 };
-const settings = Object.assign({}, DEFAULTS, safeParse(localStorage.getItem("ytdl-settings")));
+const stored = safeParse(localStorage.getItem("ytdl-settings"));
+// Avant la 1.2.0, la session était à choisir à la main : passe en automatique.
+if (!stored.settingsVersion) delete stored.cookiesBrowser;
+const settings = Object.assign({}, DEFAULTS, stored);
 function save() { localStorage.setItem("ytdl-settings", JSON.stringify(settings)); }
 function safeParse(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
 
@@ -172,7 +175,7 @@ async function analyze() {
   btn.classList.add("loading"); btn.disabled = true;
   info = null; renderPreviewLoading(); updateDownloadBtn();
   try {
-    info = await invoke("analyze", { url, cookiesBrowser: settings.cookiesBrowser || null });
+    info = await analyzeWithSession(url);
     selected = new Set(info.entries.map((_, i) => i));
     filter = "";
     renderPreview();
@@ -242,16 +245,18 @@ function renderPreviewLoading() {
     </div>`;
 }
 
+const COOKIES_UNREADABLE = /DPAPI|cookies? database|failed to decrypt|unsupported browser/i;
+
 // Traduit les erreurs fréquentes de yt-dlp. `login` : la connexion peut aider.
 function explain(msg) {
   const m = String(msg || "");
   if (/SESSION_REQUISE/.test(m)) return { text: "Votre session YouTube n'est plus active. Reconnectez-vous pour continuer.", login: true };
   if (/not a bot/i.test(m)) {
-    return settings.cookiesBrowser
+    return settings.cookiesBrowser && !(settings.cookiesBrowser === "auto" && !loggedIn)
       ? { text: "YouTube bloque encore votre connexion internet malgré la session choisie. Reconnectez-vous, coupez votre VPN si vous en avez un, ou réessayez plus tard.", login: true }
-      : { text: "YouTube demande de se connecter pour vérifier que vous n'êtes pas un robot. Connectez-vous, puis l'app réessaiera toute seule. Couper un VPN ou attendre quelques heures peut aussi suffire.", login: true };
+      : { text: "YouTube demande de se connecter pour vérifier que vous n'êtes pas un robot, et l'app n'a pas trouvé de navigateur connecté à YouTube qui fonctionne. Connectez-vous, puis l'app réessaiera toute seule. Couper un VPN ou attendre quelques heures peut aussi suffire.", login: true };
   }
-  if (/DPAPI|cookie database|failed to decrypt/i.test(m)) return { text: "Windows empêche de lire la session de ce navigateur. Connectez-vous plutôt directement dans l'app.", login: true };
+  if (COOKIES_UNREADABLE.test(m)) return { text: "Windows empêche de lire la session de ce navigateur. Connectez-vous plutôt directement dans l'app.", login: true };
   if (/confirm your age|age.restricted/i.test(m)) return { text: "Cette vidéo a une limite d'âge : YouTube demande un compte connecté.", login: true };
   if (/private video/i.test(m)) return { text: "Cette vidéo est privée : il faut un compte qui y a accès.", login: true };
   return { text: m, login: false };
@@ -263,13 +268,38 @@ function explain(msg) {
 const BROWSERS = { firefox: "Firefox", zen: "Zen", librewolf: "LibreWolf", floorp: "Floorp", waterfox: "Waterfox", chrome: "Chrome", edge: "Edge", brave: "Brave", vivaldi: "Vivaldi", opera: "Opera" };
 const CHROMIUM = ["chrome", "edge", "brave", "vivaldi", "opera"];
 let loggedIn = false;
+let lastGood = null; // dernière session qui a fonctionné, essayée en premier
+
+// Sessions à essayer dans l'ordre. En automatique : navigateurs connectés à
+// YouTube, puis compte de l'app, puis sans compte.
+async function sessionChain() {
+  if (settings.cookiesBrowser !== "auto") return [settings.cookiesBrowser];
+  const list = (await invoke("session_sources")) || [""];
+  return list.includes(lastGood) ? [lastGood, ...list.filter((s) => s !== lastGood)] : list;
+}
+
+async function analyzeWithSession(url) {
+  let first;
+  for (const source of await sessionChain()) {
+    try {
+      const r = await invoke("analyze", { url, cookiesBrowser: source || null });
+      lastGood = source;
+      return r;
+    } catch (err) {
+      if (!explain(err).login) throw err; // vidéo supprimée, pas d'internet… : inutile d'insister
+      // Un navigateur illisible n'explique rien si les autres essais échouent autrement.
+      if (!first || COOKIES_UNREADABLE.test(first)) first = err;
+    }
+  }
+  throw first;
+}
 
 function renderSession(browsers) {
   if (browsers) renderSession.list = browsers;
   const list = renderSession.list || [];
-  const opts = [["", "Aucune"], ["app", loggedIn ? "Compte connecté dans l'app" : "Compte de l'app (à connecter)"],
+  const opts = [["auto", "Automatique (conseillé)"], ["", "Aucune"], ["app", loggedIn ? "Compte connecté dans l'app" : "Compte de l'app (à connecter)"],
     ...list.map((b) => [b, (BROWSERS[b] || b) + (CHROMIUM.includes(b) ? " (souvent bloqué par Windows)" : "")])];
-  if (renderSession.list && !opts.some(([v]) => v === settings.cookiesBrowser)) { settings.cookiesBrowser = ""; save(); }
+  if (renderSession.list && !opts.some(([v]) => v === settings.cookiesBrowser)) { settings.cookiesBrowser = "auto"; save(); }
   const sel = $("#opt-cookies");
   sel.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("");
   sel.value = settings.cookiesBrowser;
@@ -287,7 +317,10 @@ $("#login-go").addEventListener("click", async () => {
   $("#login-modal").classList.add("hidden");
   let ok = false;
   try { ok = await invoke("youtube_login"); } catch (err) { toast(String(err), "err"); return; }
-  if (ok) { settings.cookiesBrowser = "app"; save(); }
+  if (ok) {
+    lastGood = "app";
+    if (settings.cookiesBrowser !== "app") { settings.cookiesBrowser = "auto"; save(); }
+  }
   await refreshAccount();
   if (!ok) { toast("Connexion annulée."); return; }
   toast("Connecté à YouTube.", "ok");
@@ -298,15 +331,14 @@ $("#login-go").addEventListener("click", async () => {
 $("#btn-account").addEventListener("click", async () => {
   if (!loggedIn) { askLogin(); return; }
   try { await invoke("youtube_logout"); } catch (err) { toast(String(err), "err"); return; }
-  if (settings.cookiesBrowser === "app") { settings.cookiesBrowser = ""; save(); }
+  if (settings.cookiesBrowser === "app") { settings.cookiesBrowser = "auto"; save(); }
   await refreshAccount();
   toast("Déconnecté de YouTube.");
 });
 document.addEventListener("click", (e) => { if (e.target.closest("[data-login]")) askLogin(); });
 
 function retryJob(j) {
-  j.req.cookiesBrowser = settings.cookiesBrowser;
-  Object.assign(j, { status: "queued", percent: 0, message: null, stream: 0 });
+  Object.assign(j, { chain: null, attempt: 0, cancelled: false, status: "queued", percent: 0, message: null, stream: 0 });
   renderJob(j);
 }
 
@@ -502,14 +534,31 @@ function baseRequest() {
   };
 }
 
+// Secondes depuis « 90 », « 1:30 » ou « 1:02:03 » ; null si illisible (comme trim.rs).
+function parseTime(s) {
+  s = s.replaceAll(",", ".");
+  if (!/^\d+(\.\d+)?(:\d+(\.\d+)?){0,2}$/.test(s)) return null;
+  return s.split(":").reduce((a, p) => a * 60 + parseFloat(p), 0);
+}
+function sectionProblem(start, end, duration) {
+  const a = start ? parseTime(start) : 0, b = end ? parseTime(end) : null;
+  if (a === null || (end && b === null)) return "Extrait : écrivez les temps comme 1:30 ou 1:02:03.";
+  if (b !== null && b <= a) return "Extrait : la fin doit être après le début.";
+  if (duration && a >= duration) return `Extrait : la vidéo ne dure que ${fmtDur(duration)}.`;
+  return "";
+}
+
 $("#btn-download").addEventListener("click", () => {
   if (!info) return;
   if (!settings.dest) { toast("Choisissez d'abord un dossier de destination.", "err"); return; }
+  const start = $("#opt-start").value.trim(), end = $("#opt-end").value.trim();
+  const problem = info.kind === "video" && sectionProblem(start, end, info.duration);
+  if (problem) { toast(problem, "err"); return; }
   const base = baseRequest();
   const label = describe();
   const add = [];
   if (info.kind === "video") {
-    add.push({ title: info.title, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: $("#opt-start").value.trim(), sectionEnd: $("#opt-end").value.trim() } });
+    add.push({ title: info.title, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: start, sectionEnd: end } });
   } else {
     [...selected].sort((a, b) => a - b).forEach((i) => {
       const e = info.entries[i];
@@ -539,7 +588,8 @@ function pump() {
     if (running >= max) break;
     if (j.status !== "queued") continue;
     j.status = "starting"; running++;
-    invoke("start_download", { job: j.req }).catch((err) => {
+    startJob(j).catch((err) => {
+      if (tryNextSession(j, String(err))) return;
       j.status = "error"; j.message = String(err); renderJob(j); updateStats(); pump();
     });
     renderJob(j);
@@ -547,10 +597,31 @@ function pump() {
   updateStats();
 }
 
+async function startJob(j) {
+  j.chain ||= await sessionChain();
+  j.req.cookiesBrowser = j.chain[j.attempt || 0];
+  if (!j.cancelled) await invoke("start_download", { job: j.req });
+  // Annulé pendant la préparation : le téléchargement n'existait pas encore.
+  if (j.cancelled) {
+    await invoke("cancel_download", { id: j.id });
+    if (j.status === "starting") { j.status = "cancelled"; renderJob(j); updateStats(); pump(); }
+  }
+}
+
+// Session refusée : recommence avec la suivante. Faux s'il n'y en a plus.
+function tryNextSession(j, message) {
+  if (j.cancelled || !j.chain || !explain(message).login || (j.attempt || 0) + 1 >= j.chain.length) return false;
+  j.attempt = (j.attempt || 0) + 1;
+  Object.assign(j, { status: "queued", percent: 0, message: null, stream: 0 });
+  renderJob(j); pump();
+  return true;
+}
+
 listen("dl-progress", (ev) => {
   const p = ev.payload;
   const j = jobs.get(p.id);
   if (!j) return;
+  if (p.status === "error" && tryNextSession(j, p.message)) return;
   const wasActive = ACTIVE.includes(j.status);
   Object.assign(j, {
     status: p.status, speed: p.speed, eta: p.eta, downloaded: p.downloaded, total: p.total,
@@ -682,6 +753,7 @@ $("#queue-list").addEventListener("click", (e) => {
   if (!j) return;
   switch (b.dataset.act) {
     case "cancel":
+      j.cancelled = true;
       if (j.status === "queued") { j.status = "cancelled"; renderJob(j); updateStats(); }
       else invoke("cancel_download", { id: j.id });
       break;
@@ -703,7 +775,7 @@ $("#btn-clear").addEventListener("click", () => {
 $("#btn-cancel-all").addEventListener("click", () => {
   for (const j of jobs.values()) {
     if (j.status === "queued") { j.status = "cancelled"; renderJob(j); }
-    else if (ACTIVE.includes(j.status)) invoke("cancel_download", { id: j.id });
+    else if (ACTIVE.includes(j.status)) { j.cancelled = true; invoke("cancel_download", { id: j.id }); }
   }
   updateStats();
 });

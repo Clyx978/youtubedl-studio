@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod session;
+mod trim;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -650,27 +651,13 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     a
 }
 
-/// Coupe un extrait du fichier téléchargé (copie des flux, sans réencodage).
-/// `--download-sections` de yt-dlp se bloque souvent sur YouTube : on coupe après coup.
-fn trim_file(file: &str, start: &str, end: &str) -> Result<(), String> {
-    let src = Path::new(file);
-    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
-    let tmp = src.with_extension(format!("cut.{ext}"));
-    let mut c = command(ffmpeg_path());
-    c.args(["-y", "-hide_banner", "-loglevel", "error"]);
-    if !start.is_empty() {
-        c.args(["-ss", start]);
+/// Dossier de travail d'un extrait, effacé quoi qu'il arrive.
+struct WorkDir(PathBuf);
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    if !end.is_empty() {
-        c.args(["-to", end]);
-    }
-    c.arg("-i").arg(src).args(["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"]).arg(&tmp);
-    let out = c.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Découpage impossible : {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    std::fs::rename(&tmp, src).map_err(|e| e.to_string())
 }
 
 fn num(x: &str) -> Option<f64> {
@@ -692,9 +679,21 @@ fn pp_label(pp: &str) -> String {
 }
 
 #[tauri::command]
-async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobRequest) -> Result<(), String> {
+async fn start_download(app: AppHandle, state: State<'_, Downloads>, mut job: JobRequest) -> Result<(), String> {
+    let section = trim::Section::parse(&job.section_start, &job.section_end)?;
+    let (app2, source) = (app.clone(), job.cookies_browser.clone());
+    let session = tauri::async_runtime::spawn_blocking(move || session::resolve(&app2, &source))
+        .await
+        .map_err(|e| e.to_string())??;
+    // Un extrait est préparé à part : la vidéo complète éventuellement déjà
+    // présente dans le dossier de destination n'est ni reprise ni écrasée.
+    let dest = PathBuf::from(&job.dest);
+    let work = section.map(|_| WorkDir(dest.join(format!(".extrait-{}", sanitize(&job.id)))));
+    if let Some(w) = &work {
+        std::fs::create_dir_all(&w.0).map_err(|e| format!("Impossible d'écrire dans {} : {e}", dest.display()))?;
+        job.dest = w.0.to_string_lossy().into_owned();
+    }
     let args = build_args(&job);
-    let session = session::resolve(&app, &job.cookies_browser)?;
     let mut child = ytdlp()
         .args(&session.args)
         .args(&args)
@@ -705,7 +704,6 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         .map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
 
     let id = job.id.clone();
-    let section = (job.section_start.clone(), job.section_end.clone());
     let map = state.0.clone();
     map.lock().unwrap().insert(id.clone(), Running { pid: child.id(), cancelled: false });
 
@@ -780,6 +778,37 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         let status = child.wait();
         drop(session);
         let _ = err_thread.join();
+        let is_cancelled = map.lock().unwrap().get(&id).map(|r| r.cancelled).unwrap_or(false);
+        let downloaded = status.map(|s| s.success()).unwrap_or(false);
+
+        let mut cut = Ok(());
+        if let (true, false, Some(section), Some(w), Some(file)) = (downloaded, is_cancelled, section, &work, p.file.clone()) {
+            p.status = "processing".into();
+            p.speed = None;
+            p.eta = None;
+            let src = PathBuf::from(&file);
+            let sub = src.parent().and_then(|d| d.strip_prefix(&w.0).ok()).unwrap_or(Path::new(""));
+            let mut shown = -1;
+            let result = trim::cut(&src, section, &dest.join(sub), &mut |pid, done| {
+                if let Some(pid) = pid {
+                    // « Annuler » arrête maintenant ffmpeg.
+                    if let Some(r) = map.lock().unwrap().get_mut(&id) {
+                        r.pid = pid;
+                        if r.cancelled {
+                            kill(pid);
+                        }
+                    }
+                }
+                let pct = (done * 100.0) as i32;
+                if pct != shown {
+                    shown = pct;
+                    p.stage = Some(format!("Découpage de l'extrait {pct} %"));
+                    emit(&p);
+                }
+            });
+            cut = result.map(|f| p.file = Some(f.to_string_lossy().into_owned()));
+        }
+        drop(work);
         let cancelled = map.lock().unwrap().remove(&id).map(|r| r.cancelled).unwrap_or(false);
 
         p.speed = None;
@@ -787,19 +816,8 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         p.stage = None;
         if cancelled {
             p.status = "cancelled".into();
-        } else if status.map(|s| s.success()).unwrap_or(false) {
-            let (st, en) = (section.0.trim().to_string(), section.1.trim().to_string());
-            let trimmed = match (&p.file, st.is_empty() && en.is_empty()) {
-                (Some(f), false) => {
-                    p.status = "processing".into();
-                    p.stage = Some("Découpage de l'extrait".into());
-                    emit(&p);
-                    p.stage = None;
-                    trim_file(f, &st, &en)
-                }
-                _ => Ok(()),
-            };
-            match trimmed {
+        } else if downloaded {
+            match cut {
                 Ok(()) => {
                     p.status = "done".into();
                     p.percent = Some(100.0);
@@ -826,13 +844,17 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
     Ok(())
 }
 
+/// Tue un processus et ses enfants (yt-dlp lance ffmpeg).
+fn kill(pid: u32) {
+    let _ = command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
+}
+
 #[tauri::command]
 fn cancel_download(state: State<Downloads>, id: String) {
     let mut map = state.0.lock().unwrap();
     if let Some(r) = map.get_mut(&id) {
         r.cancelled = true;
-        // Tue yt-dlp et ses enfants (ffmpeg).
-        let _ = command("taskkill").args(["/PID", &r.pid.to_string(), "/T", "/F"]).status();
+        kill(r.pid);
     }
 }
 
@@ -876,6 +898,7 @@ fn main() {
             check_tools,
             install_tools,
             update_ytdlp,
+            session::session_sources,
             session::youtube_status,
             session::youtube_login,
             session::youtube_logout,
@@ -886,6 +909,12 @@ fn main() {
             open_path,
             read_clipboard
         ])
+        .on_window_event(|w, e| {
+            // Ne pas laisser tourner l'app pour une fenêtre YouTube restée ouverte.
+            if w.label() == "main" && matches!(e, tauri::WindowEvent::Destroyed) {
+                w.app_handle().exit(0);
+            }
+        })
         .run(tauri::generate_context!())
         .expect("erreur au lancement de YoutubeDL Studio");
 }

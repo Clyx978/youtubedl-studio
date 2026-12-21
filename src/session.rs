@@ -1,11 +1,13 @@
 // Session YouTube : YouTube demande parfois de se connecter (« not a bot »).
-// Deux sources : la connexion faite dans l'app (page Google officielle, cookies
-// gardés par WebView2) ou un navigateur déjà connecté.
+// Sources possibles : un navigateur déjà connecté, ou la connexion faite dans
+// l'app (page Google officielle, cookies gardés par WebView2). L'interface les
+// essaie dans l'ordre de `session_sources`.
 use crate::data_dir;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-use tauri::webview::Cookie;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::webview::{Cookie, PageLoadEvent};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3D%252F";
@@ -46,6 +48,50 @@ fn is_logged_in(cookies: &[Cookie<'static>]) -> bool {
     cookies.iter().any(|c| c.name() == "LOGIN_INFO")
 }
 
+/// Garde la session valide. Google renouvelle régulièrement une partie des
+/// cookies, mais seulement quand YouTube est ouvert dans un navigateur ; sans
+/// cela la session est refusée après quelques heures alors que ses cookies
+/// existent toujours. On ouvre donc YouTube dans une fenêtre invisible.
+fn keep_alive(app: &AppHandle) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(15 * 60)) || app.get_webview_window("login").is_some() {
+        return;
+    }
+    let token = |app: &AppHandle| {
+        youtube_cookies(app).iter().find(|c| c.name() == "__Secure-1PSIDTS").map(|c| c.value().to_string())
+    };
+    let before = token(app);
+    let loaded = Arc::new(AtomicBool::new(false));
+    let flag = loaded.clone();
+    let window = WebviewWindowBuilder::new(app, "keepalive", WebviewUrl::External("https://www.youtube.com/".parse().unwrap()))
+        .visible(false)
+        .skip_taskbar(true)
+        .focused(false)
+        .on_navigation(|u| matches!(u.scheme(), "https" | "about" | "blob" | "data"))
+        .on_page_load(move |_, p| {
+            if matches!(p.event(), PageLoadEvent::Finished) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        })
+        .build();
+    let Ok(window) = window else { return };
+    // Fini dès que le jeton a changé ; s'il est encore bon, Google n'y touche pas.
+    let start = Instant::now();
+    let mut loaded_at: Option<Instant> = None;
+    while start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(300));
+        if loaded_at.is_none() && loaded.load(Ordering::Relaxed) {
+            loaded_at = Some(Instant::now());
+        }
+        if token(app) != before || loaded_at.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
+            *last = Some(Instant::now());
+            break;
+        }
+    }
+    let _ = window.destroy();
+}
+
 /// Format Netscape, celui que lit `yt-dlp --cookies`.
 fn netscape(cookies: &[Cookie<'static>]) -> String {
     let mut out = String::from("# Netscape HTTP Cookie File\n");
@@ -72,6 +118,9 @@ pub fn resolve(app: &AppHandle, source: &str) -> Result<Session, String> {
     match source {
         "" => Ok(Session::default()),
         "app" => {
+            if is_logged_in(&youtube_cookies(app)) {
+                keep_alive(app);
+            }
             let cookies = youtube_cookies(app);
             if !is_logged_in(&cookies) {
                 return Err("SESSION_REQUISE".into());
@@ -91,7 +140,10 @@ pub fn resolve(app: &AppHandle, source: &str) -> Result<Session, String> {
             // Navigateurs dérivés de Firefox : yt-dlp les lit si on donne le profil.
             let spec = match firefox_like(browser) {
                 Some(profile) => format!("firefox:{}", profile.display()),
-                None => browser.to_string(),
+                None => match chromium_like(browser).and_then(|(_, p)| p) {
+                    Some(profile) => format!("{browser}:{}", profile.display()),
+                    None => browser.to_string(),
+                },
             };
             Ok(Session { args: vec!["--cookies-from-browser".into(), spec], file: None })
         }
@@ -100,7 +152,22 @@ pub fn resolve(app: &AppHandle, source: &str) -> Result<Session, String> {
 
 // --------------------------------------------------------------------------- navigateurs
 
-/// Profil utilisé le plus récemment d'un navigateur de la famille Firefox.
+/// Ordre d'essai.
+const BROWSERS: [&str; 10] =
+    ["zen", "chrome", "edge", "brave", "firefox", "opera", "vivaldi", "librewolf", "floorp", "waterfox"];
+
+/// Le fichier contient-il ce texte ? Suffit pour savoir si un cookie existe :
+/// SQLite garde les noms en clair. Un faux positif coûte juste un essai de plus.
+fn contains(file: &Path, text: &[u8]) -> bool {
+    std::fs::read(file).map(|b| b.windows(text.len()).any(|w| w == text)).unwrap_or(false)
+}
+
+fn firefox_connected(profile: &Path) -> bool {
+    ["cookies.sqlite", "cookies.sqlite-wal"].iter().any(|f| contains(&profile.join(f), b"LOGIN_INFO"))
+}
+
+/// Profil d'un navigateur de la famille Firefox : de préférence un profil
+/// connecté à YouTube, sinon le plus récemment utilisé.
 fn firefox_like(id: &str) -> Option<PathBuf> {
     let folder = match id {
         "firefox" => "Mozilla\\Firefox",
@@ -116,33 +183,63 @@ fn firefox_like(id: &str) -> Option<PathBuf> {
         .flatten()
         .filter_map(|e| {
             let m = std::fs::metadata(e.path().join("cookies.sqlite")).ok()?;
-            Some((m.modified().ok()?, e.path()))
+            Some((firefox_connected(&e.path()), m.modified().ok()?, e.path()))
         })
-        .max_by_key(|(t, _)| *t)
-        .map(|(_, p)| p)
+        .max_by_key(|(connected, t, _)| (*connected, *t))
+        .map(|(_, _, p)| p)
 }
 
-/// Navigateurs présents sur ce PC, les plus fiables d'abord.
+/// Navigateur basé sur Chromium : dossier de données, et profil connecté à
+/// YouTube que l'app peut lire. Chrome, Edge et Brave récents chiffrent leurs
+/// cookies pour eux seuls (« v20 ») ou verrouillent le fichier : illisibles.
+fn chromium_like(id: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let local = dirs::data_local_dir()?;
+    let dir = match id {
+        "chrome" => local.join("Google\\Chrome\\User Data"),
+        "edge" => local.join("Microsoft\\Edge\\User Data"),
+        "brave" => local.join("BraveSoftware\\Brave-Browser\\User Data"),
+        "vivaldi" => local.join("Vivaldi\\User Data"),
+        "opera" => dirs::config_dir()?.join("Opera Software\\Opera Stable"),
+        _ => return None,
+    };
+    let profile = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| contains(&p.join("Network\\Cookies"), b"LOGIN_INFOv10"));
+    Some((dir, profile))
+}
+
+/// Navigateurs présents sur ce PC.
 pub fn installed_browsers() -> Vec<String> {
-    let mut v: Vec<String> = ["firefox", "zen", "librewolf", "floorp", "waterfox"]
+    BROWSERS
         .iter()
-        .filter(|b| firefox_like(b).is_some())
+        .filter(|b| firefox_like(b).is_some() || chromium_like(b).is_some())
         .map(|b| b.to_string())
-        .collect();
-    let local = dirs::data_local_dir().unwrap_or_default();
-    let roaming = dirs::config_dir().unwrap_or_default();
-    for (id, path) in [
-        ("chrome", local.join("Google\\Chrome\\User Data")),
-        ("edge", local.join("Microsoft\\Edge\\User Data")),
-        ("brave", local.join("BraveSoftware\\Brave-Browser\\User Data")),
-        ("vivaldi", local.join("Vivaldi\\User Data")),
-        ("opera", roaming.join("Opera Software\\Opera Stable")),
-    ] {
-        if path.is_dir() {
-            v.push(id.into());
+        .collect()
+}
+
+/// Sessions à essayer dans l'ordre : navigateurs connectés à YouTube et
+/// lisibles, compte connecté dans l'app, puis sans compte.
+#[tauri::command]
+pub async fn session_sources(app: AppHandle) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v: Vec<String> = BROWSERS
+            .iter()
+            .filter(|b| {
+                firefox_like(b).is_some_and(|p| firefox_connected(&p))
+                    || chromium_like(b).is_some_and(|(_, p)| p.is_some())
+            })
+            .map(|b| b.to_string())
+            .collect();
+        if is_logged_in(&youtube_cookies(&app)) {
+            v.push("app".into());
         }
-    }
-    v
+        v.push(String::new());
+        v
+    })
+    .await
+    .unwrap_or_else(|_| vec![String::new()])
 }
 
 // --------------------------------------------------------------------------- connexion
