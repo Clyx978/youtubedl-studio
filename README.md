@@ -64,6 +64,7 @@ Les téléchargements sont alors liés à ce compte, que YouTube peut limiter ou
 - Un fichier déjà présent n'est jamais écrasé : le nouveau s'appelle `Titre (2)`.
 - Page avec plusieurs vidéos : seules celles que vous cochez sont téléchargées.
 - File d'attente : progression, vitesse et temps restant de chaque vidéo ; compte à rebours de toute la file, qui suit vos ajouts et annulations ; annulation, réessai, ouverture du fichier ou du dossier.
+- Le PC ne se met pas en veille tout seul tant qu'un téléchargement est en cours (l'écran peut s'éteindre).
 - Bouton « Mettre à jour » pour l'app, yt-dlp, FFmpeg et Deno (à utiliser si YouTube casse quelque chose).
 - Les réglages sont mémorisés.
 

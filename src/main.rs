@@ -1347,6 +1347,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
     let first = launch()?;
 
     std::thread::spawn(move || {
+        let _awake = Awake::new();
         let emit = |p: &Progress| {
             let _ = app.emit("dl-progress", p.clone());
         };
@@ -1548,6 +1549,34 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         emit(&p);
     });
     Ok(())
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadExecutionState(flags: u32) -> u32;
+}
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+const ES_SYSTEM_REQUIRED: u32 = 1;
+
+/// Empêche la mise en veille automatique du PC tant qu'il existe ; l'écran peut
+/// s'éteindre. Windows retient la demande par fil d'exécution, et l'oublie avec lui.
+struct Awake;
+
+impl Awake {
+    fn new() -> Self {
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        Awake
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        unsafe {
+            // Repart du délai complet : le téléchargement suivant a le temps de se préparer.
+            SetThreadExecutionState(ES_SYSTEM_REQUIRED);
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
 }
 
 /// Tue un processus et ses enfants (yt-dlp lance ffmpeg).
@@ -1760,6 +1789,17 @@ mod tests {
     fn lines_survive_bad_encoding() {
         let v: Vec<String> = lines(&b"FILE|\xc9t\xe9.mp4\r\nsuite\n"[..]).collect();
         assert_eq!(v, ["FILE|\u{fffd}t\u{fffd}.mp4", "suite"]);
+    }
+
+    #[test]
+    fn the_pc_stays_awake_during_a_download() {
+        // Chaque appel rend l'état précédent de ce fil.
+        let state = || unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        let awake = Awake::new();
+        assert_eq!(state(), ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        drop(awake);
+        drop(Awake::new());
+        assert_eq!(state(), ES_CONTINUOUS);
     }
 
     #[test]

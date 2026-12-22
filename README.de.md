@@ -62,6 +62,7 @@ Downloads sind dann mit diesem Konto verknüpft, das YouTube bei Missbrauch eins
 - Eine vorhandene Datei wird nie überschrieben: Die neue heißt `Titel (2)`.
 - Seite mit mehreren Videos: Nur die angekreuzten werden heruntergeladen.
 - Warteschlange: Fortschritt, Geschwindigkeit und Restzeit für jedes Video; Countdown für die ganze Warteschlange, der sich beim Hinzufügen oder Abbrechen anpasst; abbrechen, erneut versuchen, Datei oder Ordner öffnen.
+- Der PC geht nicht von selbst in den Ruhezustand, solange ein Download läuft (der Bildschirm darf ausgehen).
 - Die Einstellungen werden gespeichert.
 
 ## Selbst kompilieren

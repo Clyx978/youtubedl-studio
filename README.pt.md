@@ -62,6 +62,7 @@ Os downloads ficam então ligados a essa conta, que o YouTube pode limitar ou su
 - Um arquivo existente nunca é sobrescrito: o novo se chama `Título (2)`.
 - Página com vários vídeos: só os que você marca são baixados.
 - Fila: progresso, velocidade e tempo restante de cada vídeo; contagem regressiva da fila inteira, que acompanha o que você adiciona ou cancela; cancelar, tentar de novo, abrir o arquivo ou a pasta.
+- O PC não entra em suspensão sozinho enquanto houver um download em andamento (a tela pode se apagar).
 - As configurações são lembradas.
 
 ## Compilar

@@ -62,6 +62,7 @@ Las descargas quedan entonces vinculadas a esa cuenta, que YouTube puede limitar
 - Un archivo que ya existe nunca se sobrescribe: el nuevo se llama `Título (2)`.
 - Página con varios vídeos: solo se descargan los que marcas.
 - Cola: progreso, velocidad y tiempo restante de cada vídeo; cuenta atrás de toda la cola, que se adapta cuando añades o cancelas; cancelar, reintentar, abrir el archivo o la carpeta.
+- El PC no se suspende solo mientras haya una descarga en curso (la pantalla puede apagarse).
 - Los ajustes se recuerdan.
 
 ## Compilar

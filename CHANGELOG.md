@@ -1,5 +1,9 @@
 # Historique des versions
 
+## 1.7.4 — 22 décembre 2026
+
+- Le PC ne se met plus en veille tout seul pendant les téléchargements. L'écran peut s'éteindre, et la veille normale revient dès que la file est finie.
+
 ## 1.7.3 — 22 décembre 2026
 
 Corrections après une nouvelle vérification complète par trois relecteurs externes.

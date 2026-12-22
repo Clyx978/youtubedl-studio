@@ -62,6 +62,7 @@ Downloads are then linked to this account, which YouTube may limit or suspend in
 - An existing file is never overwritten: the new one is named `Title (2)`.
 - Page with several videos: only the ones you tick are downloaded.
 - Queue: progress, speed and time left for each video; live countdown for the whole queue, which follows what you add or cancel; cancel, retry, open file or folder.
+- The PC does not go to sleep on its own while a download is running (the screen can turn off).
 - Settings are remembered.
 
 ## Build
