@@ -170,17 +170,16 @@ pub fn cut(src: &Path, section: Section, on: &mut dyn FnMut(Option<u32>, f64)) -
             media.duration as u64 % 60
         ));
     }
-    let end = match section.end {
-        Some(e) if media.duration > 0.0 => e.min(media.duration),
-        Some(e) => e,
-        None => media.duration,
-    };
-    let length = end - section.start;
+    // Certains fichiers ne disent pas leur durée : on coupe alors jusqu'au bout.
+    let known = Some(media.duration).filter(|d| *d > 0.0);
+    let end = section.end.map(|e| e.min(known.unwrap_or(e))).or(known);
+    let length = end.map_or(f64::INFINITY, |e| e - section.start);
     let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_lowercase();
     let input = src.to_string_lossy().into_owned();
     let step1 = src.with_extension(format!("cut1.{ext}"));
     let step2 = src.with_extension(format!("cut2.{ext}"));
-    let (ss, t) = (format!("{:.3}", section.start), format!("{length:.3}"));
+    let ss = format!("{:.3}", section.start);
+    let limit = if end.is_some() { strings(&["-t", &format!("{length:.3}")]) } else { vec![] };
 
     // Un sous-titre commencé avant la coupe décalerait tout le fichier : on les
     // recale nous-mêmes.
@@ -203,7 +202,9 @@ pub fn cut(src: &Path, section: Section, on: &mut dyn FnMut(Option<u32>, f64)) -
     let even = "crop=trunc(iw/2)*2:trunc(ih/2)*2";
     let mut a;
     if let Some((index, ten_bits)) = media.video {
-        a = strings(&["-ss", &ss, "-i", &input, "-t", &t, "-map", &format!("0:{index}"), "-map", "0:a?"]);
+        a = strings(&["-ss", &ss, "-i", &input]);
+        a.extend(limit);
+        a.extend(strings(&["-map", &format!("0:{index}"), "-map", "0:a?"]));
         a.extend(if ext == "webm" {
             strings(&["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-deadline", "realtime", "-cpu-used", "4", "-row-mt", "1", "-c:a", "libopus", "-b:a", "160k"])
         } else if ten_bits {
@@ -216,10 +217,17 @@ pub fn cut(src: &Path, section: Section, on: &mut dyn FnMut(Option<u32>, f64)) -
         }
     } else {
         // Audio seul : la copie est déjà précise à quelques centièmes de seconde.
-        a = strings(&["-i", &input, "-ss", &ss, "-t", &t, "-map", "0:a", "-c:a", if ext == "flac" { "flac" } else { "copy" }]);
+        a = strings(&["-i", &input, "-ss", &ss]);
+        a.extend(limit);
+        a.extend(strings(&["-map", "0:a", "-c:a", if ext == "flac" { "flac" } else { "copy" }]));
     }
     a.push(step1.to_string_lossy().into_owned());
-    ffmpeg(&a, &mut |pid, secs| on(pid, if length > 0.0 { (secs / length).clamp(0.0, 1.0) } else { 0.0 }))?;
+    ffmpeg(&a, &mut |pid, secs| on(pid, if length.is_finite() { (secs / length).clamp(0.0, 1.0) } else { 0.0 }))?;
+
+    let end = match end {
+        Some(e) => e,
+        None => section.start + probe(&step1)?.duration,
+    };
 
     let mut result = step1.clone();
     if media.cover.is_some() || !subs.is_empty() {
@@ -286,6 +294,24 @@ mod tests {
         assert!(Section::parse("x", "").is_err());
         assert_eq!(Section::parse("0:30", "2:15").unwrap().unwrap().label(135.0), "[0m30-2m15]");
         assert_eq!(Section::parse("", "1:00:05").unwrap().unwrap().label(3605.0), "[0m00-1h00m05]");
+    }
+
+    #[test]
+    fn open_ended_clip_of_a_file_without_duration() {
+        let dir = std::env::temp_dir().join(format!("ydl-trim-nodur-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Écrit dans un tube, un WEBM ne connaît pas sa durée.
+        let o = command("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=10:d=4", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-f", "webm", "pipe:1"])
+            .output()
+            .unwrap();
+        let src = dir.join("src.webm");
+        std::fs::write(&src, o.stdout).unwrap();
+        assert_eq!(probe(&src).unwrap().duration, 0.0);
+        let (file, label) = cut(&src, Section::parse("0:01", "").unwrap().unwrap(), &mut |_, _| {}).unwrap();
+        assert!((probe(&file).unwrap().duration - 3.0).abs() < 0.2);
+        assert_eq!(label, "[0m01-0m04]");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn json(p: &Path) -> Value {

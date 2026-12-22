@@ -102,8 +102,9 @@ function playlistBytes(entries, known, o) {
   let total = 0;
   const seen = new Set();
   for (const e of entries) {
-    if (seen.has(e.url)) continue;
-    seen.add(e.url);
+    const key = `${e.item || ""} ${e.url}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const v = known.get(e.url);
     const exact = v && videoBytes(v, o);
     if (exact) total += exact;
@@ -115,7 +116,8 @@ function playlistBytes(entries, known, o) {
 
 /** Quelques vidéos réparties dans la playlist, à analyser pour affiner. */
 function sampleEntries(entries, n = 5) {
-  const list = [...new Map(entries.map((e) => [e.url, e])).values()];
+  // `item` : son adresse est celle de toute la page, l'analyser n'apprend rien.
+  const list = [...new Map(entries.filter((e) => !e.item).map((e) => [e.url, e])).values()];
   if (list.length <= n) return list;
   return Array.from({ length: n }, (_, i) => list[Math.floor(((i + 0.5) * list.length) / n)]);
 }

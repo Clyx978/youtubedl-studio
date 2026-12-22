@@ -272,7 +272,8 @@ fn dotted(c: &Cookie<'static>) -> Cookie<'static> {
     dotted
 }
 
-/// Efface la session et renvoie ses cookies.
+/// Efface la session et renvoie ses cookies. WebView2 efface un peu après avoir
+/// répondu : attend que ce soit fait.
 fn forget(app: &AppHandle) -> Vec<Cookie<'static>> {
     let Some(w) = app.get_webview_window("main") else { return vec![] };
     let mut cookies = w.cookies().unwrap_or_default();
@@ -280,6 +281,12 @@ fn forget(app: &AppHandle) -> Vec<Cookie<'static>> {
     for c in &cookies {
         let _ = w.delete_cookie(dotted(c));
         let _ = w.delete_cookie(c.clone());
+    }
+    for _ in 0..15 {
+        if !is_logged_in(&youtube_cookies(app)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     cookies
 }
@@ -302,14 +309,7 @@ fn restore(app: &AppHandle, cookies: Vec<Cookie<'static>>) {
 pub async fn youtube_logout(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         forget(&app);
-        // WebView2 efface un peu après avoir répondu.
-        for _ in 0..15 {
-            if !is_logged_in(&youtube_cookies(&app)) {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        Err("La déconnexion a échoué.".to_string())
+        if is_logged_in(&youtube_cookies(&app)) { Err("La déconnexion a échoué.".to_string()) } else { Ok(()) }
     })
     .await
     .map_err(|e| e.to_string())?

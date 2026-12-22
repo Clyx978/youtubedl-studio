@@ -1,5 +1,19 @@
 # Historique des versions
 
+## 1.5.2 — 21 décembre 2026
+
+Corrections après une quatrième relecture complète du code.
+
+- Limite de vitesse : « 5 Mo/s », « 5MB » ou « 2,5M » sont acceptés, au lieu de faire échouer tous les téléchargements.
+- Une vidéo privée est annoncée comme privée dans la file, et non comme un blocage « robot ».
+- Le message de fin indique aussi les téléchargements en erreur.
+- Page avec plusieurs vidéos : seules celles qui sont cochées sont téléchargées.
+- Un lien qui donne deux vidéos du même titre n'en perd plus une.
+- Modifier le lien vide l'ancienne analyse, et « Coller » prévient si le texte n'est pas un lien.
+- Fermer l'app pendant la préparation d'un téléchargement demande confirmation.
+- Si yt-dlp plante au début d'un téléchargement, l'app réessaie une fois.
+- Petits défauts : noms de fichiers en « NA - », extrait sans heure de fin quand la durée est inconnue, dossier temporaire oublié sur une clé USB débranchée, reconnexion à YouTube.
+
 ## 1.5.1 — 21 décembre 2026
 
 Corrections après une troisième relecture complète du code.

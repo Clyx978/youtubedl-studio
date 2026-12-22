@@ -53,6 +53,7 @@ let sampling = false;
 let lastError = null;     // erreur affichée dans l'aperçu
 const jobs = new Map();   // id -> job
 let lastClip = "";
+let analyzedUrl = "";     // lien de l'aperçu affiché ou en cours
 
 // ---------------------------------------------------------------------------
 // Utilitaires
@@ -236,6 +237,7 @@ async function analyze() {
   const run = ++analysis;
   btn.classList.add("loading"); btn.disabled = true;
   hideClip();
+  analyzedUrl = url;
   info = null; lastError = null; known = new Map(); sampling = false; renderPreviewLoading(); updateDownloadBtn();
   try {
     const found = await analyzeWithSession(url);
@@ -298,10 +300,10 @@ urlInput.addEventListener("paste", (e) => {
   e.preventDefault(); urlInput.value = text; analyze();
 });
 
-// Lien effacé : son analyse, ou celle en cours, n'a plus lieu d'être.
+// Lien effacé ou modifié : son analyse, ou celle en cours, n'a plus lieu d'être.
 urlInput.addEventListener("input", () => {
-  if (urlInput.value.trim()) return;
-  analysis++;
+  if (!analyzedUrl || urlInput.value.trim() === analyzedUrl) return;
+  analysis++; analyzedUrl = "";
   info = null; lastError = null; known = new Map(); selected = new Set(); filter = ""; sampling = false;
   $("#btn-analyze").classList.remove("loading"); $("#btn-analyze").disabled = false;
   preview.className = "preview empty"; preview.replaceChildren(emptyState);
@@ -314,9 +316,9 @@ async function pasteFromClipboard() {
   if (!text) { try { text = await navigator.clipboard.readText(); } catch { /* rien */ } }
   text = text.trim();
   if (!text) { toast(L("Le presse-papiers est vide.")); return; }
+  if (!isUrl(text)) { toast(L("Ce n'est pas un lien valide (il doit commencer par http)."), "err"); return; }
   urlInput.value = text;
-  hideClip();
-  if (isUrl(text)) analyze();
+  analyze();
 }
 $("#btn-paste").addEventListener("click", pasteFromClipboard);
 
@@ -470,7 +472,7 @@ $("#btn-account").addEventListener("click", async () => {
 document.addEventListener("click", (e) => { if (e.target.closest("[data-login]")) askLogin(); });
 
 function retryJob(j) {
-  Object.assign(j, { chain: null, attempt: 0, cancelled: false, status: "queued", percent: 0, message: null, stream: 0 });
+  Object.assign(j, { chain: null, attempt: 0, why: null, told: false, cancelled: false, status: "queued", percent: 0, message: null, stream: 0 });
   renderJob(j);
 }
 
@@ -675,10 +677,17 @@ function baseRequest() {
     compat: settings.compat, audioFormat: settings.audioFormat, audioQuality: settings.audioQuality,
     template: settings.template, embedThumbnail: settings.embedThumbnail, embedMetadata: settings.embedMetadata,
     embedChapters: settings.embedChapters, subtitles: settings.subtitles, subLangs: settings.subLangs.trim() || defaultSubs(),
-    sponsorblock: settings.sponsorblock, cookiesBrowser: settings.cookiesBrowser, rateLimit: settings.rateLimit,
+    sponsorblock: settings.sponsorblock, cookiesBrowser: settings.cookiesBrowser, rateLimit: parseRate(settings.rateLimit),
     fragments: +settings.fragments || 1, keepMtime: settings.keepMtime,
-    sectionStart: "", sectionEnd: "", subfolder: null, index: null,
+    sectionStart: "", sectionEnd: "", subfolder: null, index: null, item: null,
   };
+}
+
+// « 5 Mo/s », « 5MB » ou « 2,5M » -> « 5M », la forme de yt-dlp ; null si illisible.
+function parseRate(s) {
+  if (!s.trim()) return "";
+  const m = s.trim().match(/^(\d+(?:[.,]\d+)?)\s*([kmg]?)(?:i?[bo])?(?:\/s)?$/i);
+  return m && parseFloat(m[1].replace(",", ".")) > 0 ? m[1].replace(",", ".") + m[2].toUpperCase() : null;
 }
 
 // Secondes depuis « 90 », « 1:30 » ou « 1:02:03 » ; null si illisible (comme trim.rs).
@@ -702,6 +711,7 @@ $("#btn-download").addEventListener("click", () => {
   const problem = info.kind === "video" && sectionProblem(start, end, info.duration);
   if (problem) { toast(problem, "err"); return; }
   const base = baseRequest();
+  if (base.rateLimit === null) { toast(L("Limite de vitesse illisible : écrivez par exemple 5M ou 500K."), "err"); return; }
   let add = [];
   if (info.kind === "video") {
     add.push({ title: info.title, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: start, sectionEnd: end } });
@@ -709,11 +719,12 @@ $("#btn-download").addEventListener("click", () => {
     const seen = new Set();
     [...selected].sort((a, b) => a - b).forEach((i) => {
       const e = info.entries[i];
-      if (seen.has(e.url)) return; // même vidéo deux fois dans la playlist
-      seen.add(e.url);
+      const key = `${e.item || ""} ${e.url}`;
+      if (seen.has(key)) return; // même vidéo deux fois dans la playlist
+      seen.add(key);
       add.push({
         title: e.title, thumb: e.thumbnail,
-        req: { ...base, url: e.url, subfolder: settings.plSubfolder ? info.title : null, index: settings.plNumber ? i + 1 : null },
+        req: { ...base, url: e.url, item: e.item || null, subfolder: settings.plSubfolder ? info.title : null, index: settings.plNumber ? i + 1 : null },
       });
     });
   }
@@ -744,7 +755,7 @@ function pump() {
     j.status = "starting"; running++;
     startJob(j).catch((err) => {
       if (tryNextSession(j, String(err))) return;
-      j.status = j.cancelled ? "cancelled" : "error"; j.message = String(err); renderJob(j); updateStats(); pump();
+      j.status = j.cancelled ? "cancelled" : "error"; j.message = failure(j, String(err)); renderJob(j); updateStats(); pump(); notifyEnd();
     });
     renderJob(j);
   }
@@ -763,12 +774,18 @@ async function startJob(j) {
 
 // Session refusée : recommence avec la suivante. Faux s'il n'y en a plus.
 function tryNextSession(j, message) {
-  if (j.cancelled || !j.chain || !explain(message).login || (j.attempt || 0) + 1 >= j.chain.length) return false;
+  if (j.cancelled || !j.chain || !explain(message).login) return false;
+  // Comme pour l'analyse : un navigateur illisible n'explique rien si la suite échoue autrement.
+  if (!j.why || COOKIES_UNREADABLE.test(j.why)) j.why = message;
+  if ((j.attempt || 0) + 1 >= j.chain.length) return false;
   j.attempt = (j.attempt || 0) + 1;
   Object.assign(j, { status: "queued", percent: 0, message: null, stream: 0 });
   renderJob(j); pump();
   return true;
 }
+
+/** Vraie raison d'un échec : celle de la première session, pas du dernier essai. */
+const failure = (j, message) => (j.why && explain(message).login ? j.why : message);
 
 listen("dl-progress", (ev) => {
   const p = ev.payload;
@@ -778,23 +795,27 @@ listen("dl-progress", (ev) => {
   const wasActive = ACTIVE.includes(j.status);
   Object.assign(j, {
     status: p.status, speed: p.speed, eta: p.eta, downloaded: p.downloaded, total: p.total,
-    stream: p.stream, stage: p.stage, file: p.file || j.file, message: p.message, resolution: p.resolution,
+    stream: p.stream, stage: p.stage, file: p.file || j.file, message: p.status === "error" ? failure(j, p.message) : p.message, resolution: p.resolution,
   });
   if (p.percent != null) j.percent = p.percent;
   renderJob(j);
   if (wasActive && !ACTIVE.includes(j.status)) {
-    if (j.status === "done") notifyDone(j);
     pump();
+    notifyEnd();
   }
   updateStats();
 });
 
-function notifyDone(j) {
-  const anyLeft = [...jobs.values()].some((x) => x.status === "queued" || ACTIVE.includes(x.status));
-  if (!anyLeft) {
-    const n = [...jobs.values()].filter((x) => x.status === "done").length;
-    toast(n > 1 ? L("Tous les téléchargements sont terminés ✓") : L("Terminé : {0}", titleText(j.title)), "ok");
-  }
+/** Une fois la file vide : bilan de ce qui n'a pas encore été annoncé. */
+function notifyEnd() {
+  const all = [...jobs.values()];
+  if (all.some((x) => x.status === "queued" || ACTIVE.includes(x.status))) return;
+  const ended = all.filter((x) => !x.told && ["done", "error"].includes(x.status));
+  if (!ended.length) return;
+  ended.forEach((x) => { x.told = true; });
+  const bad = ended.filter((x) => x.status === "error").length, title = titleText(ended[0].title) || ended[0].req.url;
+  if (bad) toast(ended.length > 1 ? L("Téléchargements réussis : {0} · en erreur : {1}", ended.length - bad, bad) : L("Échec : {0}", title), "err");
+  else toast(ended.length > 1 ? L("Tous les téléchargements sont terminés ✓") : L("Terminé : {0}", title), "ok");
 }
 
 function statusText(j) {

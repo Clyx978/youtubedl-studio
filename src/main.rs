@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -599,6 +599,8 @@ struct Entry {
     duration: Option<f64>,
     thumbnail: Option<String>,
     uploader: Option<String>,
+    /// Position dans une page qui contient plusieurs vidéos : elles ont toutes son adresse.
+    item: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -678,6 +680,7 @@ fn entry_from(v: &Value) -> Option<Entry> {
         duration: v.get("duration").and_then(Value::as_f64),
         thumbnail,
         uploader: s(v, "uploader").or_else(|| s(v, "channel")),
+        item: None,
     })
 }
 
@@ -691,10 +694,12 @@ fn resolution(width: f64, height: f64) -> u32 {
 /// Aplati les playlists imbriquées (ex. onglets d'une chaîne).
 fn collect_entries(v: &Value, out: &mut Vec<Entry>) {
     if let Some(list) = v.get("entries").and_then(Value::as_array) {
-        for e in list {
+        let page = s(v, "webpage_url");
+        for (i, e) in list.iter().enumerate() {
             if e.get("entries").is_some() {
                 collect_entries(e, out);
-            } else if let Some(en) = entry_from(e) {
+            } else if let Some(mut en) = entry_from(e) {
+                en.item = (page.as_ref() == Some(&en.url)).then_some(i + 1);
                 out.push(en);
             }
         }
@@ -797,6 +802,7 @@ struct JobRequest {
     dest: String,
     subfolder: Option<String>,
     index: Option<u32>,
+    item: Option<u32>,
     mode: String,
     quality: String,
     container: String,
@@ -906,11 +912,13 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     // toute la légende comme titre (YouTube s'arrête à 100).
     let name = match j.template.as_str() {
         "title_id" => "%(title).120s [%(id)s]",
-        "channel_title" => "%(uploader).60s - %(title).120s",
-        "date_title" => "%(upload_date>%Y-%m-%d)s - %(title).120s",
+        // Chaîne ou date inconnue : rien, plutôt que « NA - ».
+        "channel_title" => "%(uploader|).60s%(uploader& - |)s%(title).120s",
+        "date_title" => "%(upload_date>%Y-%m-%d|)s%(upload_date& - |)s%(title).120s",
         _ => "%(title).120s",
     };
-    let mut out = String::new();
+    // Un dossier par vidéo : deux du même titre s'écraseraient.
+    let mut out = String::from("%(autonumber)s/");
     if let Some(i) = j.index {
         out.push_str(&format!("{i:03} - "));
     }
@@ -971,6 +979,9 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         push(&["-N", &j.fragments.to_string()]);
     }
     push(&[if j.keep_mtime { "--mtime" } else { "--no-mtime" }]);
+    if let Some(i) = j.item {
+        push(&["--playlist-items", &i.to_string()]);
+    }
     push(&["--", &j.url]);
     a
 }
@@ -1020,6 +1031,9 @@ fn clean_work_dirs() {
     for record in std::fs::read_dir(records_dir()).into_iter().flatten().flatten() {
         let Ok(path) = std::fs::read_to_string(record.path()).map(PathBuf::from) else { continue };
         let ours = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORK_PREFIX));
+        if ours && path.ancestors().last().is_some_and(|root| !root.exists()) {
+            continue; // clé USB débranchée : une prochaine fois
+        }
         if ours && path.is_dir() && std::fs::remove_dir_all(&path).is_err() {
             continue; // réessaie au prochain lancement
         }
@@ -1073,6 +1087,24 @@ fn pp_label(pp: &str) -> String {
 
 #[tauri::command]
 async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobRequest) -> Result<(), String> {
+    let id = job.id.clone();
+    {
+        // Inscrit dès la préparation : fermer l'app pendant celle-ci pose la question.
+        // Même verrou que la fermeture : rien ne démarre après elle.
+        let mut m = state.map.lock().unwrap();
+        if state.closing.load(Ordering::Relaxed) {
+            return Err("L'app se ferme.".into());
+        }
+        m.insert(id.clone(), Running { pid: 0, cancelled: false });
+    }
+    let started = prepare_download(app, state.map.clone(), job).await;
+    if started.is_err() {
+        state.map.lock().unwrap().remove(&id);
+    }
+    started
+}
+
+async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running>>>, job: JobRequest) -> Result<(), String> {
     let section = trim::Section::parse(&job.section_start, &job.section_end)?;
     let (app2, source) = (app.clone(), job.cookies_browser.clone());
     let session = tauri::async_runtime::spawn_blocking(move || session::resolve(&app2, &source))
@@ -1087,36 +1119,34 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         target.push(sanitize(sub));
     }
 
-    let temp = TempDir::new();
     let id = job.id.clone();
-    let map = state.map.clone();
     // Format audio demandé, si une conversion est nécessaire.
     let audio = (job.mode == "audio" && job.audio_format != "best").then(|| job.audio_format.clone());
-    let mut child = {
-        // Même verrou que la fermeture : rien ne démarre après elle.
-        let mut m = map.lock().unwrap();
-        if state.closing.load(Ordering::Relaxed) {
-            return Err("L'app se ferme.".into());
-        }
-        let child = ytdlp(&temp)
-            .args(&session.args)
-            .args(build_args(&job))
-            .current_dir(&work.path)
+    let args = [session.args.clone(), build_args(&job)].concat();
+    let (map2, id2, folder) = (map.clone(), id.clone(), work.path.clone());
+    let launch = move || -> Result<(TempDir, Child, mpsc::Receiver<String>), String> {
+        let temp = TempDir::new();
+        // Même verrou que « Annuler » : rien ne démarre après lui.
+        let mut m = map2.lock().unwrap();
+        let running = m.get_mut(&id2).filter(|r| !r.cancelled).ok_or("Annulé")?;
+        let mut child = ytdlp(&temp)
+            .args(&args)
+            .current_dir(&folder)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
             .spawn()
             .map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
-        m.insert(id.clone(), Running { pid: child.id(), cancelled: false });
-        child
+        running.pid = child.id();
+        // yt-dlp écrit la progression sur stdout et les étapes de traitement sur stderr.
+        let (tx, rx) = mpsc::channel::<String>();
+        let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let tx2 = tx.clone();
+        std::thread::spawn(move || lines(stdout).for_each(|l| drop(tx.send(l))));
+        std::thread::spawn(move || lines(stderr).for_each(|l| drop(tx2.send(l))));
+        Ok((temp, child, rx))
     };
-
-    // yt-dlp écrit la progression sur stdout et les étapes de traitement sur stderr.
-    let (tx, rx) = mpsc::channel::<String>();
-    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let tx2 = tx.clone();
-    std::thread::spawn(move || lines(stdout).for_each(|l| drop(tx.send(l))));
-    std::thread::spawn(move || lines(stderr).for_each(|l| drop(tx2.send(l))));
+    let first = launch()?;
 
     std::thread::spawn(move || {
         let emit = |p: &Progress| {
@@ -1129,65 +1159,80 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         let mut files: Vec<String> = Vec::new(); // une page peut contenir plusieurs vidéos
         let mut last_format = String::new();
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        for line in rx {
-            if let Some(rest) = line.strip_prefix("PROG|") {
-                let f: Vec<&str> = rest.split('|').collect();
-                // Format « NA » : un sous-titre, pas la vidéo ni l'audio.
-                if f.len() < 7 || f[6] == "NA" {
-                    continue;
+        let is_cancelled = || map.lock().unwrap().get(&id).map(|r| r.cancelled).unwrap_or(false);
+        let mut running = Some(first);
+        let mut retried = false;
+        while let Some((temp, mut child, rx)) = running.take() {
+            for line in rx {
+                if let Some(rest) = line.strip_prefix("PROG|") {
+                    let f: Vec<&str> = rest.split('|').collect();
+                    // Format « NA » : un sous-titre, pas la vidéo ni l'audio.
+                    if f.len() < 7 || f[6] == "NA" {
+                        continue;
+                    }
+                    if f[6] != last_format {
+                        last_format = f[6].to_string();
+                        p.stream += 1;
+                    }
+                    p.status = "downloading".into();
+                    p.stage = None;
+                    p.downloaded = num(f[1]);
+                    p.total = num(f[2]).or_else(|| num(f[3]));
+                    p.speed = num(f[4]);
+                    p.eta = num(f[5]);
+                    p.percent = match (p.downloaded, p.total) {
+                        (Some(d), Some(t)) if t > 0.0 => Some((d / t * 100.0).min(100.0)),
+                        _ => None,
+                    };
+                    // Limite le flux d'événements (~8/s), sauf à la fin d'un flux.
+                    if f[0] == "finished" || last_emit.elapsed().as_millis() >= 120 {
+                        last_emit = std::time::Instant::now();
+                        emit(&p);
+                    }
+                } else if let Some(rest) = line.strip_prefix("PP|") {
+                    if let Some(("started", pp)) = rest.split_once('|') {
+                        p.status = "processing".into();
+                        p.stage = Some(pp_label(pp));
+                        p.speed = None;
+                        p.eta = None;
+                        emit(&p);
+                    }
+                } else if let Some(file) = line.strip_prefix("FILE|") {
+                    files.push(file.to_string());
+                } else if let Some(rest) = line.strip_prefix("RES|") {
+                    let v: Vec<Option<f64>> = rest.split('|').map(num).collect();
+                    if let [w, Some(h), fps] = v[..] {
+                        let r = resolution(w.unwrap_or(h), h);
+                        p.resolution = Some(match fps {
+                            Some(f) if f > 31.0 => format!("{r}p{f:.0}"),
+                            _ => format!("{r}p"),
+                        });
+                    }
+                } else if !line.trim().is_empty() && !line.starts_with("WARNING") {
+                    errors.push(line.trim().to_string());
+                    if errors.len() > 20 {
+                        errors.remove(0);
+                    }
                 }
-                if f[6] != last_format {
-                    last_format = f[6].to_string();
-                    p.stream += 1;
-                }
-                p.status = "downloading".into();
-                p.stage = None;
-                p.downloaded = num(f[1]);
-                p.total = num(f[2]).or_else(|| num(f[3]));
-                p.speed = num(f[4]);
-                p.eta = num(f[5]);
-                p.percent = match (p.downloaded, p.total) {
-                    (Some(d), Some(t)) if t > 0.0 => Some((d / t * 100.0).min(100.0)),
-                    _ => None,
-                };
-                // Limite le flux d'événements (~8/s), sauf à la fin d'un flux.
-                if f[0] == "finished" || last_emit.elapsed().as_millis() >= 120 {
-                    last_emit = std::time::Instant::now();
-                    emit(&p);
-                }
-            } else if let Some(rest) = line.strip_prefix("PP|") {
-                if let Some(("started", pp)) = rest.split_once('|') {
-                    p.status = "processing".into();
-                    p.stage = Some(pp_label(pp));
-                    p.speed = None;
-                    p.eta = None;
-                    emit(&p);
-                }
-            } else if let Some(file) = line.strip_prefix("FILE|") {
-                files.push(file.to_string());
-            } else if let Some(rest) = line.strip_prefix("RES|") {
-                let v: Vec<Option<f64>> = rest.split('|').map(num).collect();
-                if let [w, Some(h), fps] = v[..] {
-                    let r = resolution(w.unwrap_or(h), h);
-                    p.resolution = Some(match fps {
-                        Some(f) if f > 31.0 => format!("{r}p{f:.0}"),
-                        _ => format!("{r}p"),
-                    });
-                }
-            } else if !line.trim().is_empty() && !line.starts_with("WARNING") {
-                errors.push(line.trim().to_string());
-                if errors.len() > 20 {
-                    errors.remove(0);
+            }
+
+            // Le code de retour signale aussi les étapes secondaires ratées : ce qui
+            // compte est d'avoir reçu un fichier, annoncé seulement une fois complet.
+            let _ = child.wait();
+            drop(temp);
+            // yt-dlp.exe plante parfois au démarrage, sans rapport avec la vidéo.
+            if !retried && files.is_empty() && errors.iter().any(|l| l.contains(CRASH)) && !is_cancelled() {
+                retried = true;
+                match launch() {
+                    Ok(again) => {
+                        errors.clear();
+                        running = Some(again);
+                    }
+                    Err(e) => errors.push(e),
                 }
             }
         }
-
-        // Le code de retour signale aussi les étapes secondaires ratées : ce qui
-        // compte est d'avoir reçu un fichier, annoncé seulement une fois complet.
-        let _ = child.wait();
         drop(session);
-        drop(temp);
-        let is_cancelled = || map.lock().unwrap().get(&id).map(|r| r.cancelled).unwrap_or(false);
         p.speed = None;
         p.eta = None;
 
@@ -1535,6 +1580,18 @@ mod tests {
         running.kill().unwrap();
         running.wait().unwrap();
         assert!(remove_dir(&dir));
+    }
+
+    #[test]
+    fn page_with_several_videos_keeps_positions() {
+        let page = serde_json::json!({"webpage_url": "http://x/p", "entries": [
+            {"id": "a", "title": "A", "webpage_url": "http://x/p"},
+            {"id": "b", "title": "B", "webpage_url": "http://x/p"},
+            {"id": "c", "title": "C", "url": "http://x/c"},
+        ]});
+        let mut out = Vec::new();
+        collect_entries(&page, &mut out);
+        assert_eq!(out.iter().map(|e| e.item).collect::<Vec<_>>(), [Some(1), Some(2), None]);
     }
 
     #[test]
