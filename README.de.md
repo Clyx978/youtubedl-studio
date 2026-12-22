@@ -29,7 +29,7 @@ Französisch, Englisch, Spanisch, Deutsch und Portugiesisch. Die App verwendet d
 
 ## Aktualisieren
 
-Klicken Sie auf **Aktualisieren**: Die App aktualisiert yt-dlp, FFmpeg und Deno und danach sich selbst. Sie lädt die neueste hier veröffentlichte Version herunter, prüft die Datei, installiert sie und öffnet sich wieder. Nutzen Sie diese Schaltfläche auch, wenn YouTube etwas verändert hat. Vor Version 1.4.0 starten Sie das neue Setup: Es ersetzt die App und startet sie neu. Ihre Einstellungen bleiben erhalten.
+Ein roter Punkt auf der Schaltfläche zeigt ein Update an: Die App prüft das bei jedem Start. Klicken Sie auf **Aktualisieren**: Die App aktualisiert yt-dlp, FFmpeg und Deno und danach sich selbst. Sie lädt die neueste hier veröffentlichte Version herunter, prüft die Datei, installiert sie und öffnet sich wieder. Nutzen Sie diese Schaltfläche auch, wenn YouTube etwas verändert hat. Vor Version 1.4.0 starten Sie das neue Setup: Es ersetzt die App und startet sie neu. Ihre Einstellungen bleiben erhalten.
 
 ## „Melden Sie sich an, um zu bestätigen, dass Sie kein Bot sind“
 

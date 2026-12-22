@@ -85,6 +85,11 @@ kbd {
 .btn.small { padding: 6px 12px; font-size: 12.5px; }
 .btn.small svg { width: 15px; height: 15px; }
 .btn.ghost { background: transparent; }
+#btn-update { position: relative; }
+.update-dot {
+  position: absolute; top: -4px; right: -4px; width: 11px; height: 11px; border-radius: 50%;
+  background: var(--a1); border: 2px solid var(--bg);
+}
 .btn.ghost:hover { background: rgba(255, 255, 255, 0.07); }
 .btn.primary {
   background: var(--grad); border-color: transparent; color: #fff;

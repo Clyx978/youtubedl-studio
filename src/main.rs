@@ -432,6 +432,7 @@ async fn install_tools(app: AppHandle, components: Vec<String>) -> Result<(), St
 // ---------------------------------------------------------------------------
 
 const URL_RELEASE: &str = "https://api.github.com/repos/Clyx978/youtubedl-studio/releases/latest";
+const URL_YTDLP_RELEASE: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
 const SETUP_PREFIX: &str = "https://github.com/Clyx978/youtubedl-studio/releases/download/";
 
 /// Setup d'une version publiée sur GitHub.
@@ -473,14 +474,30 @@ fn numbers(version: &str) -> [u32; 3] {
 struct Updates {
     components: Vec<&'static str>, // à installer, l'app en dernier
     app: Option<String>,           // nouvelle version de l'app
+    ytdlp: Option<String>,         // nouvelle version de yt-dlp, si demandée
     errors: Vec<String>,
 }
 
-/// Cherche ce qui a une version plus récente (yt-dlp se met à jour lui-même).
+fn latest_ytdlp() -> Result<String, String> {
+    let text = http_get(URL_YTDLP_RELEASE)?.into_string().map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("Réponse illisible : {e}"))?;
+    s(&v, "tag_name").ok_or_else(|| format!("Réponse illisible ({URL_YTDLP_RELEASE})"))
+}
+
+/// Cherche ce qui a une version plus récente, sans rien installer. `with_ytdlp` :
+/// yt-dlp aussi, inutile pendant une mise à jour où il s'en charge lui-même.
 #[tauri::command]
-async fn check_updates() -> Result<Updates, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let mut u = Updates { components: vec![], app: None, errors: vec![] };
+async fn check_updates(with_ytdlp: bool) -> Result<Updates, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut u = Updates { components: vec![], app: None, ytdlp: None, errors: vec![] };
+        if with_ytdlp {
+            let current = find_tool("yt-dlp").and_then(|p| version_of(&p, &["--version"], 0));
+            match latest_ytdlp() {
+                Ok(v) if current.is_some_and(|c| numbers(&c) < numbers(&v)) => u.ytdlp = Some(v),
+                Ok(_) => {}
+                Err(e) => u.errors.push(e),
+            }
+        }
         let latest = |url: &str| -> Result<[u32; 3], String> {
             let v = numbers(&http_get(url)?.into_string().map_err(|e| e.to_string())?);
             if v == [0; 3] { Err(format!("Réponse illisible ({url})")) } else { Ok(v) }

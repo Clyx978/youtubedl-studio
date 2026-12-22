@@ -29,7 +29,7 @@ French, English, Spanish, German and Portuguese. The app uses the Windows langua
 
 ## Update
 
-Click **Update**: the app updates yt-dlp, FFmpeg and Deno, then itself. It downloads the latest version published here, checks the file, installs it and reopens. Also use this button if YouTube breaks something. Before version 1.4.0, run the new Setup: it replaces the app in place and restarts it. Your settings are kept.
+A red dot on the button means an update is available: the app checks at every start. Click **Update**: the app updates yt-dlp, FFmpeg and Deno, then itself. It downloads the latest version published here, checks the file, installs it and reopens. Also use this button if YouTube breaks something. Before version 1.4.0, run the new Setup: it replaces the app in place and restarts it. Your settings are kept.
 
 ## “Sign in to confirm you're not a bot”
 

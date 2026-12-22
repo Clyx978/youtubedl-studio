@@ -35,7 +35,7 @@ Français, anglais, espagnol, allemand et portugais. L'app prend la langue de Wi
 
 ## Mettre à jour l'app
 
-Depuis la version 1.4.0, cliquez sur **Mettre à jour** : l'app télécharge la dernière version publiée ici, vérifie le fichier, l'installe et se rouvre. Avant la 1.4.0, lancez le nouveau Setup : il remplace l'app sur place puis la relance, sans question. Les réglages et les composants sont conservés. Terminez vos téléchargements avant : l'app est fermée pendant la mise à jour.
+Un point rouge sur le bouton signale une mise à jour : l'app vérifie à chaque lancement. Depuis la version 1.4.0, cliquez sur **Mettre à jour** : l'app télécharge la dernière version publiée ici, vérifie le fichier, l'installe et se rouvre. Avant la 1.4.0, lancez le nouveau Setup : il remplace l'app sur place puis la relance, sans question. Les réglages et les composants sont conservés. Terminez vos téléchargements avant : l'app est fermée pendant la mise à jour.
 
 ## « Connectez-vous pour confirmer que vous n'êtes pas un robot »
 

@@ -1,5 +1,9 @@
 # Historique des versions
 
+## 1.6.0 — 21 décembre 2026
+
+- Au lancement, l'app cherche s'il y a une mise à jour (l'app, yt-dlp, FFmpeg ou Deno). S'il y en a une, un point rouge apparaît sur « Mettre à jour » ; passez la souris dessus pour voir laquelle. Rien n'est installé sans votre clic.
+
 ## 1.5.2 — 21 décembre 2026
 
 Corrections après une quatrième relecture complète du code.

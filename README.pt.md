@@ -29,7 +29,7 @@ Francês, inglês, espanhol, alemão e português. O app usa o idioma do Windows
 
 ## Atualizar
 
-Clique em **Atualizar**: o app atualiza o yt-dlp, o FFmpeg e o Deno e depois a si mesmo. Ele baixa a última versão publicada aqui, verifica o arquivo, instala e reabre. Use também esse botão se o YouTube quebrar algo. Antes da versão 1.4.0, execute o novo Setup: ele substitui o app e o reinicia. Suas configurações são mantidas.
+Um ponto vermelho no botão indica uma atualização: o app verifica a cada abertura. Clique em **Atualizar**: o app atualiza o yt-dlp, o FFmpeg e o Deno e depois a si mesmo. Ele baixa a última versão publicada aqui, verifica o arquivo, instala e reabre. Use também esse botão se o YouTube quebrar algo. Antes da versão 1.4.0, execute o novo Setup: ele substitui o app e o reinicia. Suas configurações são mantidas.
 
 ## “Faça login para confirmar que você não é um robô”
 

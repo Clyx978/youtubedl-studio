@@ -178,8 +178,28 @@ async function refreshTools() {
   set("#pill-js", !!t.jsRuntime, t.jsRuntime ? `JS${lang === "fr" ? " " : ""}: ${t.jsRuntime}` : L("Pas de runtime JS"));
   $("#pill-js").title = L("Runtime JavaScript utilisé par yt-dlp pour YouTube");
   if (t.app) $("#app-version").textContent = ` · v${t.app}`;
-  if (t.app) $("#btn-update").title = `YoutubeDL Studio ${t.app} — ${L("Mettre à jour yt-dlp, FFmpeg, Deno et l'app")}`;
+  if (t.app) appVersion = t.app;
+  renderUpdateBtn();
   if (!settings.dest) { settings.dest = t.defaultDir; save(); renderDest(); }
+}
+
+// Mises à jour disponibles, cherchées au lancement : un point sur le bouton.
+let appVersion = "", updates = [], updateCheck = 0;
+function renderUpdateBtn() {
+  $("#update-dot").classList.toggle("hidden", !updates.length);
+  $("#btn-update").title = updates.length ? L("Mise à jour disponible : {0}", updates.join(", "))
+    : `${appVersion ? `YoutubeDL Studio ${appVersion} — ` : ""}${L("Mettre à jour yt-dlp, FFmpeg, Deno et l'app")}`;
+}
+/** Silencieuse : sans internet, l'app marche comme d'habitude. */
+async function lookForUpdates() {
+  const run = ++updateCheck;
+  const u = await invoke("check_updates", { withYtdlp: true }).catch(() => null);
+  if (!u || run !== updateCheck) return;
+  updates = [
+    ...(u.app ? [`YoutubeDL Studio ${u.app}`] : []), ...(u.ytdlp ? [`yt-dlp ${u.ytdlp}`] : []),
+    ...u.components.filter((c) => c !== "app").map((c) => COMPONENTS[c].name),
+  ];
+  renderUpdateBtn();
 }
 
 $("#btn-update").addEventListener("click", async (e) => {
@@ -196,13 +216,14 @@ $("#btn-update").addEventListener("click", async (e) => {
 async function updateAll() {
   if (setupRunning) return;
   setupRunning = true;
+  updateCheck++; // une vérification en cours ne vaut plus rien
   const errors = [];
   let news = false;
   await invoke("update_ytdlp").then(
     (out) => { news = /Updated yt-dlp|Successfully installed/i.test(out); },
     (err) => errors.push(`yt-dlp: ${String(err).trim().slice(0, 200)}`));
   try {
-    const u = await invoke("check_updates");
+    const u = await invoke("check_updates", { withYtdlp: false });
     errors.push(...u.errors.map(Lmsg));
     if (u.components.length) {
       news = true;
@@ -213,6 +234,7 @@ async function updateAll() {
     }
   } catch (err) { errors.push(Lmsg(err)); }
   setupRunning = false;
+  lookForUpdates();
   await refreshTools();
   if (!$("#setup").classList.contains("hidden")) {
     $("#setup-error").textContent = errors.join("\n");
@@ -983,6 +1005,7 @@ setMode(settings.mode);
 renderDest();
 refreshAccount().catch(() => {});
 refreshTools().catch((e) => toast(Lmsg(e), "err"));
+lookForUpdates();
 
 // Changer de langue garde l'analyse et la file d'attente.
 function setLang(code) {
@@ -1028,6 +1051,7 @@ function mockInvoke(cmd, args) {
       }, 400);
       return Promise.resolve();
     }
+    case "check_updates": return Promise.resolve({ components: ["app"], app: "9.9.9", ytdlp: null, errors: [] });
     default: return Promise.resolve(null);
   }
 }
