@@ -28,6 +28,9 @@ impl Drop for Session {
     }
 }
 
+/// Connexion en cours : la session d'avant n'existe plus qu'en mémoire.
+pub static LOGIN_OPEN: AtomicBool = AtomicBool::new(false);
+
 fn session_dir() -> PathBuf {
     data_dir().join("session")
 }
@@ -327,7 +330,8 @@ pub async fn youtube_login(app: AppHandle) -> Result<bool, String> {
         let _ = w.set_focus();
         return Err("La fenêtre de connexion est déjà ouverte.".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    LOGIN_OPEN.store(true, Ordering::Relaxed);
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let before = forget(&app);
         let window = WebviewWindowBuilder::new(&app, "login", WebviewUrl::External(LOGIN_URL.parse().unwrap()))
             .title(login_title())
@@ -360,8 +364,9 @@ pub async fn youtube_login(app: AppHandle) -> Result<bool, String> {
             }
         }
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    LOGIN_OPEN.store(false, Ordering::Relaxed);
+    result.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

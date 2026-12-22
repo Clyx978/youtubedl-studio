@@ -1,5 +1,21 @@
 # Historique des versions
 
+## 1.7.2 — 22 décembre 2026
+
+Corrections après une relecture complète, dont trois externes sur les parties critiques.
+
+- « Réessayer » après un échec d'enregistrement ne peut plus effacer la vidéo terminée que l'app avait gardée.
+- « Annuler » juste après le début d'un téléchargement l'arrête à tous les coups.
+- Grandes files et playlists (500 vidéos et plus) : la fenêtre reste fluide.
+- Le menu du clic droit ne propose plus « Actualiser » sur un message, ce qui vidait la file.
+- Vidéos de téléphone très hautes (1080×2400) : « 1080p » ne descend plus à 720p.
+- Un titre coupé au milieu d'un emoji ne fait plus perdre la vidéo.
+- Un dossier où Windows interdit d'écrire est signalé avant de télécharger, et non après.
+- Mises à jour : le proxy de Windows est utilisé, un yt-dlp bloqué par l'antivirus ne remplace plus celui qui marche, et le point rouge ne disparaît plus quand la recherche échoue.
+- Un dossier réseau absent ne fige plus la fenêtre au lancement.
+- Extraits de fichiers .ts, .mpg ou .ogv corrigés. Audio « Original » d'une vidéo muette : erreur au lieu de « Terminé ».
+- Taille estimée et temps restant plus justes dans quelques cas rares ; fermer l'app efface toujours les fichiers temporaires de connexion.
+
 ## 1.7.1 — 21 décembre 2026
 
 Corrections après une relecture complète par un relecteur externe.

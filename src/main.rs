@@ -86,7 +86,8 @@ const MIN_YTDLP: [u32; 3] = [2025, 11, 12];
 
 /// Version d'un outil : le mot `word` de la première ligne qu'il affiche.
 fn version_of(path: &Path, args: &[&str], word: usize) -> Option<String> {
-    let run = || command(path).args(args).output().ok();
+    let temp = TempDir::new();
+    let run = || in_temp(command(path), &temp).args(args).output().ok();
     // yt-dlp.exe plante parfois au démarrage : un second essai avant de le croire cassé.
     let o = run().and_then(|o| if o.status.success() { Some(o) } else { run() }).filter(|o| o.status.success())?;
     let l = first_line(&o.stdout);
@@ -151,6 +152,10 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 fn ytdlp(temp: &TempDir) -> Command {
     let mut c = command(ytdlp_path());
     c.args(common_args());
+    in_temp(c, temp)
+}
+
+fn in_temp(mut c: Command, temp: &TempDir) -> Command {
     if temp.0.is_dir() {
         c.env("TEMP", &temp.0).env("TMP", &temp.0);
     }
@@ -233,7 +238,9 @@ fn tool_status() -> ToolStatus {
     if ytdlp.is_none() {
         missing.push("ytdlp".into());
     }
-    if ffmpeg.is_none() || find_tool("ffprobe").is_none() {
+    // yt-dlp ne cherche ffprobe qu'à côté de ffmpeg.
+    let ffprobe = find_tool("ffmpeg").and_then(|p| Some(p.parent()?.join("ffprobe.exe"))).is_some_and(|p| p.is_file());
+    if ffmpeg.is_none() || !ffprobe {
         missing.push("ffmpeg".into());
     }
     if js_runtime.is_none() {
@@ -267,7 +274,7 @@ async fn check_tools() -> ToolStatus {
 
 const URL_YTDLP: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 const URL_FFMPEG: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-const URL_DENO: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+const URL_DENO: &str = "https://github.com/denoland/deno/releases/download/v{}/deno-x86_64-pc-windows-msvc.zip";
 
 const URL_FFMPEG_VERSION: &str = "https://www.gyan.dev/ffmpeg/builds/release-version";
 const URL_DENO_VERSION: &str = "https://dl.deno.land/release-latest.txt";
@@ -282,11 +289,34 @@ struct SetupProgress {
     message: Option<String>,
 }
 
+/// Proxy réglé dans Windows, comme le fait yt-dlp : « hôte:port », ou une liste
+/// « http=…;https=… ».
+fn windows_proxy() -> Option<ureq::Proxy> {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    if key.get_value::<u32, _>("ProxyEnable").ok()? == 0 {
+        return None;
+    }
+    ureq::Proxy::new(proxy_address(&key.get_value::<String, _>("ProxyServer").ok()?)?).ok()
+}
+
+fn proxy_address(setting: &str) -> Option<String> {
+    let list: Vec<&str> = setting.split(';').map(str::trim).filter(|x| !x.is_empty()).collect();
+    let of = |kind: &str| list.iter().find_map(|x| x.strip_prefix(kind));
+    let address = of("https=").or_else(|| of("http=")).or_else(|| list.iter().copied().find(|x| !x.contains('=')))?;
+    Some(if address.contains("://") { address.into() } else { format!("http://{address}") })
+}
+
 fn http_get(url: &str) -> Result<ureq::Response, String> {
     // Sans délai maximal, une connexion coupée bloquerait l'installation.
     // TLS de Windows : accepte aussi les antivirus qui inspectent les connexions.
     let tls = ureq::native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
-    let agent = ureq::AgentBuilder::new()
+    let mut agent = ureq::AgentBuilder::new().try_proxy_from_env(true);
+    if let Some(proxy) = windows_proxy() {
+        agent = agent.proxy(proxy);
+    }
+    let agent = agent
         .tls_connector(Arc::new(tls))
         .timeout_connect(std::time::Duration::from_secs(20))
         .timeout_read(std::time::Duration::from_secs(30))
@@ -349,10 +379,11 @@ fn replace_file(new: &Path, target: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Efface les anciens outils remplacés pendant qu'ils servaient.
+/// Efface les anciens outils remplacés pendant qu'ils servaient, et les restes
+/// d'une installation interrompue.
 fn clean_old_tools() {
     for f in std::fs::read_dir(tools_dir()).into_iter().flatten().flatten() {
-        if f.path().extension().is_some_and(|e| e == "old") {
+        if f.path().extension().is_some_and(|e| ["old", "part", "zip", "new"].iter().any(|x| e == *x)) {
             let _ = std::fs::remove_file(f.path());
         }
     }
@@ -394,13 +425,16 @@ fn install_one(app: &AppHandle, component: &str) -> Result<(), String> {
     match component {
         "ytdlp" => download(app, component, URL_YTDLP, &dir.join("yt-dlp.exe"))?,
         "ffmpeg" | "deno" => {
-            let (url, wanted): (&str, &[&str]) = if component == "ffmpeg" {
-                (URL_FFMPEG, &["ffmpeg.exe", "ffprobe.exe"])
+            let (url, wanted): (String, &[&str]) = if component == "ffmpeg" {
+                (URL_FFMPEG.into(), &["ffmpeg.exe", "ffprobe.exe"])
             } else {
-                (URL_DENO, &["deno.exe"])
+                // La version annoncée, et pas « latest », qui peut en être une autre.
+                let version = http_get(URL_DENO_VERSION)?.into_string().map_err(|e| e.to_string())?;
+                let [a, b, c] = numbers(&version);
+                (URL_DENO.replace("{}", &format!("{a}.{b}.{c}")), &["deno.exe"])
             };
             let zip_path = dir.join(format!("{component}.zip"));
-            download(app, component, url, &zip_path)?;
+            download(app, component, &url, &zip_path)?;
             emit("extracting");
             let r = extract(&zip_path, wanted, &dir);
             let _ = std::fs::remove_file(&zip_path);
@@ -563,14 +597,18 @@ fn update_app(app: &AppHandle) -> Result<(), String> {
         state.closing.store(true, Ordering::Relaxed);
     }
     // Par l'explorateur : lancé par l'app, le Setup s'arrêterait avec elle.
-    if let Err(e) = open_path(setup.to_string_lossy().into_owned(), false) {
-        state.closing.store(false, Ordering::Relaxed);
-        return Err(e);
-    }
+    let mut explorer = explore(&setup.to_string_lossy(), false).inspect_err(|_| state.closing.store(false, Ordering::Relaxed))?;
     let app = app.clone();
     std::thread::spawn(move || {
+        // Lui aussi s'arrête avec l'app : sur un PC lent, attendre qu'il ait transmis.
+        for _ in 0..300 {
+            if !matches!(explorer.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         std::thread::sleep(std::time::Duration::from_millis(1500));
-        app.exit(0);
+        quit(&app);
     });
     Ok(())
 }
@@ -584,7 +622,14 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
         let current = find_tool("yt-dlp").and_then(|p| version_of(&p, &["--version"], 0));
         match latest_ytdlp() {
             Ok(v) if current.is_none_or(|c| numbers(&c) < numbers(&v)) => {
-                install_one(&app, "ytdlp").map(|_| format!("Updated yt-dlp to {v}"))
+                install_one(&app, "ytdlp")?;
+                let own = tools_dir().join("yt-dlp.exe");
+                if version_of(&own, &["--version"], 0).is_none() {
+                    // Bloquée par un antivirus, elle cacherait celui du PC, qui marche.
+                    let _ = std::fs::remove_file(own);
+                    return Err("yt-dlp : installé, mais ne se lance pas. Un antivirus l'a peut-être bloqué : autorisez YoutubeDL Studio, puis réessayez.".into());
+                }
+                Ok(format!("Updated yt-dlp to {v}"))
             }
             _ => result,
         }
@@ -595,7 +640,8 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
 
 /// Met à jour le yt-dlp trouvé, là où il est.
 fn update_found_ytdlp() -> Result<String, String> {
-    let out = command(ytdlp_path()).args(["--ignore-config", "-U"]).output().map_err(|e| e.to_string())?;
+    let temp = TempDir::new();
+    let out = in_temp(command(ytdlp_path()), &temp).args(["--ignore-config", "-U"]).output().map_err(|e| e.to_string())?;
     let mut text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -883,6 +929,27 @@ struct Progress {
 struct Running {
     pid: u32,
     cancelled: bool,
+    group: Option<win32job::Job>, // yt-dlp et tout ce qu'il lance ; le fermer les arrête
+}
+
+impl Running {
+    /// `taskkill` seul raterait un processus né pendant qu'il fait sa liste, ce qui
+    /// arrive au démarrage de yt-dlp.exe : il continuerait sans que rien ne l'arrête.
+    fn stop(&mut self) {
+        self.cancelled = true;
+        self.group = None;
+        kill(self.pid);
+    }
+}
+
+fn group_with(child: &Child) -> Result<win32job::Job, win32job::JobError> {
+    use std::os::windows::io::AsRawHandle;
+    let group = win32job::Job::create()?;
+    let mut info = group.query_extended_limit_info()?;
+    info.limit_kill_on_job_close();
+    group.set_extended_limit_info(&info)?;
+    group.assign_process(child.as_raw_handle() as isize)?;
+    Ok(group)
 }
 
 #[derive(Default)]
@@ -929,11 +996,11 @@ fn video_sort(j: &JobRequest) -> String {
 
 /// « res » ne regarde que le petit côté : un film très large en 1440p (2560×1072)
 /// passerait pour du 1080p. On limite donc aussi le grand côté, avec de la marge
-/// pour le 2048×1080 (voir `fits` dans ui/size.js). À défaut, comme avant.
+/// pour les téléphones en 1080×2400 (voir `fits` dans ui/size.js). À défaut, comme avant.
 fn video_formats(j: &JobRequest) -> String {
     match j.quality.parse::<u32>() {
         Ok(h) => {
-            let max = format!("[width<=?{0}][height<=?{0}]", h * 2);
+            let max = format!("[width<=?{0}][height<=?{0}]", h * 9 / 4);
             format!("bv*{max}+ba/b{max}/bv*+ba/b")
         }
         Err(_) => "bv*+ba/b".into(),
@@ -957,7 +1024,7 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         "--print",
         "after_move:FILE|%(filepath)s",
         "--print",
-        "after_move:LIST|%(n_entries|0)s|%(playlist_id|)s",
+        "after_move:LIST|%(n_entries|0)s|%(playlist_webpage_url,playlist_id|)s",
         "--print",
         "after_move:RES|%(width)s|%(height)s|%(fps)s",
     ]);
@@ -1056,12 +1123,28 @@ fn records_dir() -> PathBuf {
 
 impl WorkDir {
     fn new(dest: &Path, id: &str) -> Result<WorkDir, String> {
-        let name = format!("{WORK_PREFIX}{}", sanitize(id));
+        let failed = |e: std::io::Error| format!("Impossible d'écrire dans {} : {e}", dest.display());
+        std::fs::create_dir_all(dest).map_err(failed)?;
+        // Court : Windows limite souvent un chemin à 260 caractères. Et toujours nouveau :
+        // celui d'un essai précédent peut contenir une vidéo gardée (voir `keep`).
+        let short: String = sanitize(id).chars().take(6).collect();
+        let mut n = 1;
+        let name = loop {
+            let name = if n == 1 { format!("{WORK_PREFIX}{short}") } else { format!("{WORK_PREFIX}{short}-{n}") };
+            match std::fs::create_dir(dest.join(&name)) {
+                Ok(()) => break name,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+                Err(e) => return Err(failed(e)),
+            }
+        };
         let w = WorkDir { path: dest.join(&name), record: records_dir().join(&name) };
         // Noté ailleurs pour le nettoyer au prochain lancement après un arrêt brutal.
         let _ = std::fs::create_dir_all(records_dir());
         let _ = std::fs::write(&w.record, w.path.to_string_lossy().as_bytes());
-        std::fs::create_dir_all(&w.path).map_err(|e| format!("Impossible d'écrire dans {} : {e}", dest.display()))?;
+        // « C:\ » accepte les dossiers mais pas les fichiers : le savoir avant de télécharger.
+        let probe = dest.join(format!("{name}.tmp"));
+        std::fs::File::create(&probe).map_err(failed)?;
+        let _ = std::fs::remove_file(probe);
         Ok(w)
     }
 
@@ -1074,15 +1157,24 @@ impl WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        if remove_dir(&self.path) {
+        // Clé USB retirée : garder la note, pour nettoyer quand elle reviendra.
+        let unplugged = self.path.ancestors().last().is_some_and(|root| !root.exists());
+        if !unplugged && remove_dir(&self.path) {
             let _ = std::fs::remove_file(&self.record);
         }
     }
 }
 
-/// Efface les dossiers de travail laissés par un arrêt brutal.
+/// Efface les dossiers de travail laissés par un arrêt brutal. La liste est relevée
+/// tout de suite, sans ceux des téléchargements à venir ; le reste en arrière-plan,
+/// car un disque réseau absent fait attendre 40 s.
 fn clean_work_dirs() {
-    for record in std::fs::read_dir(records_dir()).into_iter().flatten().flatten() {
+    let records: Vec<_> = std::fs::read_dir(records_dir()).into_iter().flatten().flatten().collect();
+    std::thread::spawn(move || clean_records(records));
+}
+
+fn clean_records(records: Vec<std::fs::DirEntry>) {
+    for record in records {
         let Ok(path) = std::fs::read_to_string(record.path()).map(PathBuf::from) else { continue };
         let ours = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORK_PREFIX));
         if ours && path.ancestors().last().is_some_and(|root| !root.exists()) {
@@ -1092,6 +1184,19 @@ fn clean_work_dirs() {
             continue; // réessaie au prochain lancement
         }
         let _ = std::fs::remove_file(record.path());
+    }
+}
+
+/// yt-dlp ne peut pas annoncer un titre coupé au milieu d'un emoji : le nom annoncé
+/// n'a pas ce demi-caractère, le vrai fichier si. Lui donne le nom annoncé.
+fn recover_name(file: &Path) {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else { return };
+    if file.exists() {
+        return;
+    }
+    let same = |f: &std::fs::DirEntry| f.file_name().to_string_lossy().replace('\u{FFFD}', "") == name.to_string_lossy().replace('\u{FFFD}', "");
+    if let Some(found) = std::fs::read_dir(dir).into_iter().flatten().flatten().find(same) {
+        let _ = std::fs::rename(found.path(), file);
     }
 }
 
@@ -1149,7 +1254,7 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         if state.closing.load(Ordering::Relaxed) {
             return Err("L'app se ferme.".into());
         }
-        m.insert(id.clone(), Running { pid: 0, cancelled: false });
+        m.insert(id.clone(), Running { pid: 0, cancelled: false, group: None });
     }
     let started = prepare_download(app, state.map.clone(), job).await;
     if started.is_err() {
@@ -1176,6 +1281,8 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
     let id = job.id.clone();
     // Format audio demandé, si une conversion est nécessaire.
     let audio = (job.mode == "audio" && job.audio_format != "best").then(|| job.audio_format.clone());
+    // « Original » d'une vidéo muette : yt-dlp laisse la vidéo telle quelle.
+    let original = job.mode == "audio" && job.audio_format == "best";
     let args = [session.args.clone(), build_args(&job)].concat();
     let (map2, id2, folder) = (map.clone(), id.clone(), work.path.clone());
     let launch = move || -> Result<(TempDir, Child, mpsc::Receiver<String>), String> {
@@ -1192,6 +1299,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
             .spawn()
             .map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))?;
         running.pid = child.id();
+        running.group = group_with(&child).ok();
         // yt-dlp écrit la progression sur stdout et les étapes de traitement sur stderr.
         let (tx, rx) = mpsc::channel::<String>();
         let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -1276,6 +1384,10 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
             // Le code de retour signale aussi les étapes secondaires ratées : ce qui
             // compte est d'avoir reçu un fichier, annoncé seulement une fois complet.
             let _ = child.wait();
+            // Windows peut redonner ce numéro à un autre programme : « Annuler » l'oublie.
+            if let Some(r) = map.lock().unwrap().get_mut(&id) {
+                r.pid = 0;
+            }
             drop(temp);
             // yt-dlp.exe plante parfois au démarrage, sans rapport avec la vidéo.
             if !retried && files.is_empty() && errors.iter().any(|l| l.contains(CRASH)) && !is_cancelled() {
@@ -1307,8 +1419,10 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         } else {
             let mut finish = |file: &String| {
                 let file = work.path.join(file);
+                recover_name(&file);
                 // yt-dlp annonce un fichier même si la fusion ou la conversion a échoué.
-                let converted = audio.as_ref().is_none_or(|a| file.extension().is_some_and(|e| e.eq_ignore_ascii_case(a)));
+                let converted = audio.as_ref().is_none_or(|a| file.extension().is_some_and(|e| e.eq_ignore_ascii_case(a)))
+                    && !(original && file.extension().is_some_and(|e| ["mp4", "webm", "mkv", "mov"].iter().any(|v| e.eq_ignore_ascii_case(v))));
                 if !file.is_file() || !converted {
                     return Err(reason.clone());
                 }
@@ -1401,8 +1515,7 @@ fn kill(pid: u32) {
 fn cancel_download(state: State<Downloads>, id: String) {
     let mut map = state.map.lock().unwrap();
     if let Some(r) = map.get_mut(&id) {
-        r.cancelled = true;
-        kill(r.pid);
+        r.stop();
     }
 }
 
@@ -1425,10 +1538,14 @@ async fn pick_folder(start: Option<String>) -> Option<String> {
     d.pick_folder().await.map(|f| f.path().to_string_lossy().into_owned())
 }
 
-#[tauri::command]
+#[tauri::command(async)] // un disque réseau absent peut faire attendre
 fn open_path(path: String, select: bool) -> Result<(), String> {
+    explore(&path, select).map(|_| ())
+}
+
+fn explore(path: &str, select: bool) -> Result<Child, String> {
     // L'explorateur ouvrirait Documents sans rien dire.
-    if !Path::new(&path).exists() {
+    if !Path::new(path).exists() {
         return Err(format!("Introuvable, déplacé ou supprimé : {path}"));
     }
     let mut c = Command::new("explorer");
@@ -1441,7 +1558,7 @@ fn open_path(path: String, select: bool) -> Result<(), String> {
             c.raw_arg(format!("\"{}\"", path.replace('/', "\\")));
         }
     }
-    c.spawn().map(|_| ()).map_err(|e| e.to_string())
+    c.spawn().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1489,8 +1606,7 @@ fn confirm_close(app: AppHandle) {
             let mut m = map.lock().unwrap();
             closing.store(true, Ordering::Relaxed);
             for r in m.values_mut() {
-                r.cancelled = true;
-                kill(r.pid);
+                r.stop();
             }
         }
         for _ in 0..50 {
@@ -1499,8 +1615,14 @@ fn confirm_close(app: AppHandle) {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        app.exit(0);
+        quit(&app);
     });
+}
+
+/// `exit` arrête tout de suite : les cookies d'une analyse en cours resteraient.
+fn quit(app: &AppHandle) {
+    session::clean_leftovers();
+    app.exit(0);
 }
 
 fn main() {
@@ -1548,10 +1670,26 @@ fn main() {
                     if !w.state::<Downloads>().map.lock().unwrap().is_empty() {
                         api.prevent_close();
                         confirm_close(w.app_handle().clone());
+                    } else if session::LOGIN_OPEN.load(Ordering::Relaxed) {
+                        // Laisse la connexion abandonnée remettre la session d'avant.
+                        api.prevent_close();
+                        let app = w.app_handle().clone();
+                        if let Some(login) = app.get_webview_window("login") {
+                            let _ = login.close();
+                        }
+                        std::thread::spawn(move || {
+                            for _ in 0..100 {
+                                if !session::LOGIN_OPEN.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            quit(&app);
+                        });
                     }
                 }
                 // Ne pas laisser tourner l'app pour une fenêtre YouTube restée ouverte.
-                tauri::WindowEvent::Destroyed => w.app_handle().exit(0),
+                tauri::WindowEvent::Destroyed => quit(w.app_handle()),
                 _ => {}
             }
         })
@@ -1646,6 +1784,15 @@ mod tests {
     }
 
     #[test]
+    fn windows_proxy_setting_is_understood() {
+        let p = |x: &str| proxy_address(x);
+        assert_eq!(p("10.0.0.1:8080").as_deref(), Some("http://10.0.0.1:8080"));
+        assert_eq!(p("http=a:1;https=b:2;ftp=c:3").as_deref(), Some("http://b:2"));
+        assert_eq!(p("http=http://a:1").as_deref(), Some("http://a:1"));
+        assert_eq!((p(""), p("socks=a:1")), (None, None));
+    }
+
+    #[test]
     fn page_with_several_videos_keeps_positions() {
         let page = serde_json::json!({"webpage_url": "http://x/p", "entries": [
             {"id": "a", "title": "A", "webpage_url": "http://x/p"},
@@ -1663,6 +1810,49 @@ mod tests {
         assert_eq!(e.thumbnail.as_deref(), Some("https://i.ytimg.com/a.jpg"));
         let e = entry_from(&serde_json::json!({"ie_key": "Youtube", "id": "abc"})).unwrap();
         assert_eq!((e.url.as_str(), e.thumbnail.as_deref()), ("https://www.youtube.com/watch?v=abc", Some("https://i.ytimg.com/vi/abc/mqdefault.jpg")));
+    }
+
+    #[test]
+    fn a_kept_video_survives_a_retry() {
+        let dir = std::env::temp_dir().join(format!("ydl-work-{}", std::process::id()));
+        let first = WorkDir::new(&dir, "abcdefgh123").unwrap();
+        let video = first.path.join("video.mp4");
+        std::fs::write(&video, "x").unwrap();
+        first.keep();
+        let second = WorkDir::new(&dir, "abcdefgh123").unwrap();
+        assert!(second.path.is_dir() && second.path != video.parent().unwrap());
+        drop(second);
+        assert!(video.is_file());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "rien d'autre ne reste");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn half_an_emoji_in_a_title_does_not_lose_the_file() {
+        use std::os::windows::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("ydl-emoji-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name: Vec<u16> = "Vacances ".encode_utf16().chain([0xd83d]).chain(".mp4".encode_utf16()).collect();
+        std::fs::write(dir.join(std::ffi::OsString::from_wide(&name)), "x").unwrap();
+        recover_name(&dir.join("Vacances .mp4"));
+        assert!(dir.join("Vacances .mp4").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_leaves_no_child_behind() {
+        for wait in [0, 20, 60] {
+            // cmd lance ping, comme yt-dlp.exe lance le vrai yt-dlp.
+            let mut child = command("cmd").args(["/c", "ping -n 30 127.0.0.1"]).stdout(Stdio::piped()).spawn().unwrap();
+            let mut r = Running { pid: child.id(), cancelled: false, group: Some(group_with(&child).unwrap()) };
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            let start = std::time::Instant::now();
+            r.stop();
+            // Le tube ne se ferme que quand plus aucun processus ne le tient.
+            let _ = child.stdout.take().unwrap().read_to_end(&mut Vec::new());
+            let _ = child.wait();
+            assert!(start.elapsed().as_secs() < 10);
+        }
     }
 
     #[test]

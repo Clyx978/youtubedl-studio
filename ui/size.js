@@ -37,7 +37,7 @@ const hasVideo = (f) => f.vcodec !== "none";
 const hasAudio = (f) => f.acodec !== "none";
 
 /** Un film très large en 1440p n'est pas du 1080p (voir `video_formats` dans main.rs). */
-const fits = (f, limit) => limit == null || f.long == null || f.long <= limit * 2;
+const fits = (f, limit) => limit == null || f.long == null || f.long <= limit * 9 / 4;
 
 /** Formats que yt-dlp prendra : [vidéo, audio] ou un seul. */
 function chosenFormats(formats, o) {
@@ -58,7 +58,10 @@ function chosenFormats(formats, o) {
   if (!video) return [];
   if (hasAudio(video)) return [video];
   const audio = pickBest(formats.filter((f) => !hasVideo(f)), keys);
-  return audio ? [video, audio] : [video];
+  if (audio) return [video, audio];
+  // Pas de son à part : yt-dlp prend alors un fichier complet, s'il y en a un.
+  const whole = videos.filter(hasAudio), near = whole.filter((f) => fits(f, limit));
+  return [pickBest(near.length ? near : whole, keys) || video];
 }
 
 // Débits (kb/s) mesurés sur les fichiers convertis.
@@ -148,6 +151,9 @@ function queueTimer({ minimum = 20, span = 300 } = {}) {
         samples = [];
         jobs.forEach((j) => begun.delete(j));
       }
+      // Une playlist entière en un seul téléchargement : sa barre repart à zéro à
+      // chaque vidéo et ne dit rien de ce qui reste.
+      if (jobs.some((j) => j.stream > 2 && ["starting", "downloading", "processing"].includes(j.status))) return null;
       const durations = jobs.map((j) => j.duration).filter((d) => d > 0);
       const average = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : 240;
       let left = 0, running = 0, waiting = 0, longest = 0;

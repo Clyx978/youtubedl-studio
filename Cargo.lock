@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "youtubedl-studio"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "arboard",
  "dirs 6.0.0",
@@ -4830,6 +4830,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "ureq",
  "win32job",
+ "winreg",
  "zip",
 ]
 

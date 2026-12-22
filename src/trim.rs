@@ -175,6 +175,9 @@ pub fn cut(src: &Path, section: Section, on: &mut dyn FnMut(Option<u32>, f64)) -
     let end = section.end.map(|e| e.min(known.unwrap_or(e))).or(known);
     let length = end.map_or(f64::INFINITY, |e| e - section.start);
     let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_lowercase();
+    // Vieux formats : ffmpeg y écrit mal nos codecs, et le TS perd le début de l'image.
+    let known_format = ["mp4", "m4v", "mov", "mkv", "webm"].contains(&ext.as_str());
+    let ext = if media.video.is_some() && !known_format { "mkv".to_string() } else { ext };
     let input = src.to_string_lossy().into_owned();
     let step1 = src.with_extension(format!("cut1.{ext}"));
     let step2 = src.with_extension(format!("cut2.{ext}"));
@@ -202,7 +205,13 @@ pub fn cut(src: &Path, section: Section, on: &mut dyn FnMut(Option<u32>, f64)) -
     let even = "crop=trunc(iw/2)*2:trunc(ih/2)*2";
     let mut a;
     if let Some((index, ten_bits)) = media.video {
-        a = strings(&["-ss", &ss, "-i", &input]);
+        a = if known_format {
+            strings(&["-ss", &ss, "-i", &input])
+        } else {
+            // Sans index, ffmpeg tombe après l'image clé : partir 15 s plus tôt.
+            let early = (section.start - 15.0).max(0.0);
+            strings(&["-ss", &format!("{early:.3}"), "-i", &input, "-ss", &format!("{:.3}", section.start - early)])
+        };
         a.extend(limit);
         a.extend(strings(&["-map", &format!("0:{index}"), "-map", "0:a?"]));
         a.extend(if ext == "webm" {
@@ -311,6 +320,26 @@ mod tests {
         let (file, label) = cut(&src, Section::parse("0:01", "").unwrap().unwrap(), &mut |_, _| {}).unwrap();
         assert!((probe(&file).unwrap().duration - 3.0).abs() < 0.2);
         assert_eq!(label, "[0m01-0m04]");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cut_ts_keeps_the_whole_picture() {
+        let dir = std::env::temp_dir().join(format!("ydl-trim-ts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.ts");
+        let o = command("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=12", "-f", "lavfi", "-i", "sine=d=12", "-c:v", "libx264", "-g", "150", "-c:a", "aac"])
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+        let (file, _) = cut(&src, Section::parse("0:03", "0:07").unwrap().unwrap(), &mut |_, _| {}).unwrap();
+        assert_eq!(file.extension().unwrap(), "mkv");
+        let o = command("ffprobe").args(["-v", "error", "-count_frames", "-select_streams", "v", "-show_entries", "stream=nb_read_frames,start_time", "-of", "csv=p=0"]).arg(&file).output().unwrap();
+        let line = crate::first_line(&o.stdout);
+        let v: Vec<f64> = line.split(',').filter_map(|x| x.parse().ok()).collect();
+        assert!(v[0] < 0.1 && (v[1] - 120.0).abs() <= 2.0, "{line}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

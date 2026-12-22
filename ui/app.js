@@ -168,7 +168,7 @@ listen("setup-progress", (ev) => {
 $("#setup-retry").addEventListener("click", async () => {
   const t = await invoke("check_tools");
   if (t.missing.length) runSetup(t.missing);
-  else { $("#setup").classList.add("hidden"); refreshTools(); }
+  else { $("#setup").classList.add("hidden"); refreshTools(); lookForUpdates(); }
 });
 
 async function refreshTools() {
@@ -198,10 +198,13 @@ async function lookForUpdates() {
   const run = ++updateCheck;
   const u = await invoke("check_updates", { withYtdlp: true }).catch(() => null);
   if (!u || run !== updateCheck) return;
+  // Une recherche ratée ne prouve pas que la mise à jour connue n'existe plus.
+  const before = u.errors.length ? updates : [];
   updates = [
     ...(u.app ? [`YoutubeDL Studio ${u.app}`] : []), ...(u.ytdlp ? [`yt-dlp ${u.ytdlp}`] : []),
     ...u.components.filter((c) => c !== "app").map((c) => COMPONENTS[c].name),
   ];
+  if (updates.length < before.length) updates = before;
   renderUpdateBtn();
 }
 
@@ -224,7 +227,7 @@ async function updateAll() {
   let news = false;
   await invoke("update_ytdlp").then(
     (out) => { news = /Updated yt-dlp|Successfully installed/i.test(out); },
-    (err) => errors.push(`yt-dlp: ${String(err).trim().slice(0, 200)}`));
+    (err) => errors.push(/^yt-dlp :/.test(err) ? Lmsg(err) : `yt-dlp: ${String(err).trim().slice(0, 200)}`));
   try {
     const u = await invoke("check_updates", { withYtdlp: false });
     errors.push(...u.errors.map(Lmsg));
@@ -356,7 +359,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 // « Actualiser » du menu clic droit viderait la file d'attente.
-document.addEventListener("contextmenu", (e) => { if (!e.target.closest("input, .err, .preview p")) e.preventDefault(); });
+document.addEventListener("contextmenu", (e) => { if (!e.target.closest("input")) e.preventDefault(); });
 
 // Lien déposé sur la fenêtre : l'utiliser, au lieu de quitter l'app pour ce site.
 document.addEventListener("dragover", (e) => e.preventDefault());
@@ -852,7 +855,7 @@ function statusText(j) {
     case "queued": return L("En attente");
     case "starting": return L("Préparation…");
     case "downloading": {
-      const part = j.mode === "video" && j.stream > 1 ? " (audio)" : "";
+      const part = j.mode === "video" && j.stream === 2 ? " (audio)" : "";
       return j.percent != null ? `${decimal(j.percent, 1)}${lang === "en" ? "" : " "}%${part}` : L("Téléchargement…");
     }
     case "processing": return j.stage ? Lmsg(j.stage) : L("Traitement…");

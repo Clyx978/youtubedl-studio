@@ -422,3 +422,8 @@ input:-webkit-autofill { -webkit-text-fill-color: var(--text); caret-color: var(
 
 /* Petite fenêtre : place au menu des langues et aux boutons. */
 @media (max-width: 1140px) { #pill-ffmpeg, #pill-js { display: none; } }
+
+/* Grande file ou playlist : ne calcule que les lignes visibles. */
+.job, .pl-item { content-visibility: auto; }
+.job { contain-intrinsic-size: auto 78px; flex-shrink: 0; }
+.pl-item { contain-intrinsic-size: auto 48px; }
