@@ -6,9 +6,15 @@ Aplicativo de desktop para Windows (Rust + Tauri) que baixa vídeos e áudio do 
 
 > O código deste projeto é escrito pelo [Claude](https://claude.com), a IA da Anthropic.
 
-![O app com um vídeo analisado e dois downloads](captures/accueil-en.png)
+**[⬇ Baixar a versão mais recente](https://github.com/Clyx978/youtubedl-studio/releases/latest)** · Windows 10 e 11, 64 bits
 
-*Vídeos das capturas: filmes livres da [Blender Foundation](https://studio.blender.org/films/).*
+![O app com um vídeo analisado e uma fila de downloads](captures/accueil-pt.png)
+
+| Uma playlist | Opções avançadas |
+|---|---|
+| ![Vídeos de uma playlist com caixas de seleção](captures/playlist-pt.png) | ![Opções avançadas: miniatura, legendas, trecho…](captures/options-pt.png) |
+
+*Vídeos das capturas: [NASA](https://www.nasa.gov). A NASA não endossa este projeto nem seu autor.*
 
 ## Instalar
 
@@ -54,7 +60,8 @@ Os downloads ficam então ligados a essa conta, que o YouTube pode limitar ou su
 - **Áudio**: MP3, M4A, OPUS, FLAC, WAV ou original, de 128 a 320 kb/s.
 - Opções avançadas: miniatura e metadados incluídos, capítulos, legendas, corte de patrocínios (SponsorBlock, exceto em trechos), data original, modelo de nome de arquivo, sessão do YouTube (vídeos privados ou com restrição de idade), limite de velocidade, fragmentos em paralelo, número de downloads simultâneos, trecho preciso (início → fim).
 - Um arquivo existente nunca é sobrescrito: o novo se chama `Título (2)`.
-- Fila: progresso, velocidade, tempo restante, cancelar, tentar de novo, abrir o arquivo ou a pasta.
+- Página com vários vídeos: só os que você marca são baixados.
+- Fila: progresso, velocidade e tempo restante de cada vídeo; contagem regressiva da fila inteira, que acompanha o que você adiciona ou cancela; cancelar, tentar de novo, abrir o arquivo ou a pasta.
 - As configurações são lembradas.
 
 ## Compilar

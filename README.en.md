@@ -6,9 +6,15 @@ Windows desktop app (Rust + Tauri) to download YouTube videos and audio to your 
 
 > The code of this project is written by [Claude](https://claude.com), Anthropic's AI.
 
-![The app with an analyzed video and two downloads](captures/accueil-en.png)
+**[⬇ Download the latest version](https://github.com/Clyx978/youtubedl-studio/releases/latest)** · Windows 10 and 11, 64-bit
 
-*Videos in the screenshots: free films by the [Blender Foundation](https://studio.blender.org/films/).*
+![The app with an analyzed video and a queue of downloads](captures/accueil-en.png)
+
+| A playlist | Advanced options |
+|---|---|
+| ![List of the videos of a playlist with checkboxes](captures/playlist-en.png) | ![Advanced options: thumbnail, subtitles, clip…](captures/options-en.png) |
+
+*Videos in the screenshots: [NASA](https://www.nasa.gov). NASA does not endorse this project or its author.*
 
 ## Install
 
@@ -54,7 +60,8 @@ Downloads are then linked to this account, which YouTube may limit or suspend in
 - **Audio**: MP3, M4A, OPUS, FLAC, WAV or original, 128 to 320 kb/s.
 - Advanced options: embedded thumbnail and metadata, chapters, subtitles, sponsor removal (SponsorBlock, except in clips), original date, file name template, YouTube session (private or age-restricted videos), speed limit, parallel fragments, number of simultaneous downloads, precise clip (start → end).
 - An existing file is never overwritten: the new one is named `Title (2)`.
-- Queue: progress, speed, time left, cancel, retry, open file or folder.
+- Page with several videos: only the ones you tick are downloaded.
+- Queue: progress, speed and time left for each video; live countdown for the whole queue, which follows what you add or cancel; cancel, retry, open file or folder.
 - Settings are remembered.
 
 ## Build

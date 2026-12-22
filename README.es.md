@@ -6,9 +6,15 @@ Aplicación de escritorio para Windows (Rust + Tauri) que descarga vídeos y aud
 
 > El código de este proyecto está escrito por [Claude](https://claude.com), la IA de Anthropic.
 
-![La app con un vídeo analizado y dos descargas](captures/accueil-en.png)
+**[⬇ Descargar la última versión](https://github.com/Clyx978/youtubedl-studio/releases/latest)** · Windows 10 y 11, 64 bits
 
-*Vídeos de las capturas: películas libres de la [Blender Foundation](https://studio.blender.org/films/).*
+![La app con un vídeo analizado y una cola de descargas](captures/accueil-es.png)
+
+| Una lista | Opciones avanzadas |
+|---|---|
+| ![Vídeos de una lista con casillas](captures/playlist-es.png) | ![Opciones avanzadas: miniatura, subtítulos, fragmento…](captures/options-es.png) |
+
+*Vídeos de las capturas: [NASA](https://www.nasa.gov). La NASA no respalda este proyecto ni a su autor.*
 
 ## Instalar
 
@@ -54,7 +60,8 @@ Las descargas quedan entonces vinculadas a esa cuenta, que YouTube puede limitar
 - **Audio**: MP3, M4A, OPUS, FLAC, WAV u original, de 128 a 320 kb/s.
 - Opciones avanzadas: miniatura y metadatos incluidos, capítulos, subtítulos, eliminación de patrocinios (SponsorBlock, salvo en fragmentos), fecha original, plantilla de nombre, sesión de YouTube (vídeos privados o con restricción de edad), límite de velocidad, fragmentos en paralelo, número de descargas simultáneas, fragmento preciso (inicio → fin).
 - Un archivo que ya existe nunca se sobrescribe: el nuevo se llama `Título (2)`.
-- Cola: progreso, velocidad, tiempo restante, cancelar, reintentar, abrir el archivo o la carpeta.
+- Página con varios vídeos: solo se descargan los que marcas.
+- Cola: progreso, velocidad y tiempo restante de cada vídeo; cuenta atrás de toda la cola, que se adapta cuando añades o cancelas; cancelar, reintentar, abrir el archivo o la carpeta.
 - Los ajustes se recuerdan.
 
 ## Compilar

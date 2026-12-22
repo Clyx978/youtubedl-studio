@@ -6,13 +6,15 @@ Application de bureau (Rust + Tauri) pour télécharger des vidéos et de l'audi
 
 > Le code de ce projet est fait par [Claude](https://claude.com), l'IA d'Anthropic.
 
-![L'app avec une vidéo analysée et deux téléchargements en cours](captures/accueil.png)
+**[⬇ Télécharger la dernière version](https://github.com/Clyx978/youtubedl-studio/releases/latest)** · Windows 10 et 11, 64 bits
+
+![L'app avec une vidéo analysée et une file de téléchargements en cours](captures/accueil.png)
 
 | Une playlist | Les options avancées |
 |---|---|
 | ![Liste des vidéos d'une playlist avec cases à cocher](captures/playlist.png) | ![Options avancées : miniature, sous-titres, extrait…](captures/options.png) |
 
-*Vidéos des captures : films libres de la [Blender Foundation](https://studio.blender.org/films/).*
+*Vidéos des captures : [NASA](https://www.nasa.gov). La NASA ne soutient ni ce projet ni son auteur.*
 
 ## Installer
 
@@ -60,7 +62,8 @@ Les téléchargements sont alors liés à ce compte, que YouTube peut limiter ou
 - **Audio** : MP3, M4A, OPUS, FLAC, WAV ou original, débit de 128 à 320 kb/s.
 - Options avancées : miniature et métadonnées intégrées, chapitres, sous-titres (langues au choix), suppression des sponsors (SponsorBlock, sauf dans un extrait), date d'origine, modèle de nom de fichier, session YouTube (vidéos privées ou avec limite d'âge), limite de vitesse, fragments parallèles, nombre de téléchargements simultanés, extrait précis (début → fin).
 - Un fichier déjà présent n'est jamais écrasé : le nouveau s'appelle `Titre (2)`.
-- File d'attente : progression, vitesse, temps restant, annulation, réessai, ouverture du fichier ou du dossier, progression et temps restant de toute la file.
+- Page avec plusieurs vidéos : seules celles que vous cochez sont téléchargées.
+- File d'attente : progression, vitesse et temps restant de chaque vidéo ; compte à rebours de toute la file, qui suit vos ajouts et annulations ; annulation, réessai, ouverture du fichier ou du dossier.
 - Bouton « Mettre à jour » pour l'app, yt-dlp, FFmpeg et Deno (à utiliser si YouTube casse quelque chose).
 - Les réglages sont mémorisés.
 

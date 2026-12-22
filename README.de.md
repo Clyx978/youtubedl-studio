@@ -6,9 +6,15 @@ Windows-Desktop-App (Rust + Tauri), die YouTube-Videos und -Audio mit **yt-dlp**
 
 > Der Code dieses Projekts ist von [Claude](https://claude.com), der KI von Anthropic, geschrieben.
 
-![Die App mit einem analysierten Video und zwei Downloads](captures/accueil-en.png)
+**[⬇ Neueste Version herunterladen](https://github.com/Clyx978/youtubedl-studio/releases/latest)** · Windows 10 und 11, 64 Bit
 
-*Videos in den Screenshots: freie Filme der [Blender Foundation](https://studio.blender.org/films/).*
+![Die App mit einem analysierten Video und einer Download-Warteschlange](captures/accueil-de.png)
+
+| Eine Playlist | Erweiterte Optionen |
+|---|---|
+| ![Videos einer Playlist mit Kontrollkästchen](captures/playlist-de.png) | ![Erweiterte Optionen: Vorschaubild, Untertitel, Ausschnitt…](captures/options-de.png) |
+
+*Videos in den Screenshots: [NASA](https://www.nasa.gov). Die NASA unterstützt weder dieses Projekt noch seinen Autor.*
 
 ## Installieren
 
@@ -54,7 +60,8 @@ Downloads sind dann mit diesem Konto verknüpft, das YouTube bei Missbrauch eins
 - **Audio**: MP3, M4A, OPUS, FLAC, WAV oder Original, 128 bis 320 kb/s.
 - Erweiterte Optionen: eingebettetes Vorschaubild und Metadaten, Kapitel, Untertitel, Entfernen von Sponsoren (SponsorBlock, nicht bei Ausschnitten), Originaldatum, Vorlage für Dateinamen, YouTube-Sitzung (private oder altersbeschränkte Videos), Tempolimit, parallele Fragmente, Anzahl gleichzeitiger Downloads, genauer Ausschnitt (Anfang → Ende).
 - Eine vorhandene Datei wird nie überschrieben: Die neue heißt `Titel (2)`.
-- Warteschlange: Fortschritt, Geschwindigkeit, Restzeit, Abbrechen, erneut versuchen, Datei oder Ordner öffnen.
+- Seite mit mehreren Videos: Nur die angekreuzten werden heruntergeladen.
+- Warteschlange: Fortschritt, Geschwindigkeit und Restzeit für jedes Video; Countdown für die ganze Warteschlange, der sich beim Hinzufügen oder Abbrechen anpasst; abbrechen, erneut versuchen, Datei oder Ordner öffnen.
 - Die Einstellungen werden gespeichert.
 
 ## Selbst kompilieren
