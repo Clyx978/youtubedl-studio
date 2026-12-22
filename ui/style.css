@@ -262,7 +262,9 @@ kbd {
 
 .toggle { display: flex; align-items: center; gap: 10px; cursor: pointer; font-size: 13.5px; font-weight: 600; }
 .toggle small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
-.toggle input { display: none; }
+.toggle { position: relative; }
+.toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.toggle input:focus-visible + .track { outline: 2px solid #b48cff; outline-offset: 2px; }
 .track {
   width: 38px; height: 22px; border-radius: 99px; background: rgba(255, 255, 255, .12); position: relative;
   transition: background .2s; flex-shrink: 0;
@@ -425,5 +427,8 @@ input:-webkit-autofill { -webkit-text-fill-color: var(--text); caret-color: var(
 
 /* Grande file ou playlist : ne calcule que les lignes visibles. */
 .job, .pl-item { content-visibility: auto; }
-.job { contain-intrinsic-size: auto 78px; flex-shrink: 0; }
-.pl-item { contain-intrinsic-size: auto 48px; }
+/* Hauteur sans la marge intérieure : 78 et 48 px en tout. */
+.job { contain-intrinsic-size: auto 54px; flex-shrink: 0; }
+.pl-item { contain-intrinsic-size: auto 36px; }
+/* Fenêtre étroite : vitesse, temps et taille passent à la ligne plutôt que d'être coupés. */
+@media (max-width: 1150px) { .job.downloading .jsub { flex-wrap: wrap; row-gap: 2px; } }

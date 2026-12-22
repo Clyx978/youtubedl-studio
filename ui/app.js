@@ -225,9 +225,11 @@ async function updateAll() {
   updateCheck++; // une vérification en cours ne vaut plus rien
   const errors = [];
   let news = false;
+  // Installé : à ne plus annoncer, même si la recherche suivante échoue.
+  const updated = (name) => { updates = updates.filter((x) => !x.startsWith(name)); };
   await invoke("update_ytdlp").then(
-    (out) => { news = /Updated yt-dlp|Successfully installed/i.test(out); },
-    (err) => errors.push(/^yt-dlp :/.test(err) ? Lmsg(err) : `yt-dlp: ${String(err).trim().slice(0, 200)}`));
+    (out) => { news = /Updated yt-dlp|Successfully installed/i.test(out); updated("yt-dlp"); },
+    (err) => errors.push(/^yt-dlp :/.test(err) ? Lmsg(err) : `yt-dlp: ${Lmsg(String(err).trim()).slice(0, 200)}`));
   try {
     const u = await invoke("check_updates", { withYtdlp: false });
     errors.push(...u.errors.map(Lmsg));
@@ -235,6 +237,7 @@ async function updateAll() {
       news = true;
       showSetup(u.components, { title: L("Mise à jour"), text: u.app ? L("YoutubeDL Studio {0} est disponible. Vos réglages sont conservés.", u.app) : L("L'app met à jour ses composants.") });
       await invoke("install_tools", { components: u.components });
+      u.components.filter((c) => c !== "app").forEach((c) => updated(COMPONENTS[c].name));
       if (u.app) return; // l'app se ferme, le Setup la rouvre
       $("#setup").classList.add("hidden");
     }
@@ -591,6 +594,9 @@ function renderPlaylistItems() {
       </div>`);
   });
   list.innerHTML = html.join("") || `<p class="muted" style="padding:14px;text-align:center">${L("Aucun résultat")}</p>`;
+  showSelected();
+}
+function showSelected() {
   $("#sel-count").textContent = L("{0} / {1} sélectionnées", selected.size, info.entries.length);
   updateDownloadBtn();
 }
@@ -599,8 +605,12 @@ preview.addEventListener("click", (e) => {
   const item = e.target.closest(".pl-item");
   if (!item) return;
   const i = +item.dataset.i;
-  selected.has(i) ? selected.delete(i) : selected.add(i);
-  renderPlaylistItems();
+  const on = !selected.has(i);
+  on ? selected.add(i) : selected.delete(i);
+  // Cette ligne seulement : refaire la liste la ferait défiler.
+  item.classList.toggle("off", !on);
+  $(".check", item).checked = on;
+  showSelected();
 });
 
 // ---------------------------------------------------------------------------
@@ -829,7 +839,8 @@ listen("dl-progress", (ev) => {
     status: p.status, speed: p.speed, eta: p.eta, downloaded: p.downloaded, total: p.total,
     stream: p.stream, stage: p.stage, file: p.file || j.file, message: p.status === "error" ? failure(j, p.message) : p.message, resolution: p.resolution,
   });
-  if (p.percent != null) j.percent = p.percent;
+  // Taille inconnue du site : pas de pourcentage, plutôt que « 0 % » jusqu'à la fin.
+  if (p.percent != null || p.status === "downloading") j.percent = p.percent;
   renderJob(j);
   if (wasActive && !ACTIVE.includes(j.status)) {
     pump();

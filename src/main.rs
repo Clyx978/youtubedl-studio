@@ -304,7 +304,7 @@ fn windows_proxy() -> Option<ureq::Proxy> {
 fn proxy_address(setting: &str) -> Option<String> {
     let list: Vec<&str> = setting.split(';').map(str::trim).filter(|x| !x.is_empty()).collect();
     let of = |kind: &str| list.iter().find_map(|x| x.strip_prefix(kind));
-    let address = of("https=").or_else(|| of("http=")).or_else(|| list.iter().copied().find(|x| !x.contains('=')))?;
+    let address = of("https=").or_else(|| list.iter().copied().find(|x| !x.contains('=')))?;
     Some(if address.contains("://") { address.into() } else { format!("http://{address}") })
 }
 
@@ -791,6 +791,8 @@ fn collect_entries(v: &Value, out: &mut Vec<Entry>) {
     }
 }
 
+const LIVE: &str = "Ce direct est en cours : il pourra être téléchargé une fois terminé.";
+
 /// Début du message affiché quand yt-dlp.exe lui-même a planté.
 const CRASH: &str = "[PYI-";
 
@@ -824,6 +826,9 @@ async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>) -
             return Err(reason(&err).unwrap_or_else(|| "Erreur inconnue".into()));
         }
         let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Réponse illisible : {e}"))?;
+        if v.get("is_live").and_then(Value::as_bool) == Some(true) {
+            return Err(LIVE.into());
+        }
         let is_playlist = v.get("_type").and_then(Value::as_str) == Some("playlist") || v.get("entries").is_some();
 
         if is_playlist {
@@ -1007,6 +1012,17 @@ fn video_formats(j: &JobRequest) -> String {
     }
 }
 
+/// Longueur laissée au titre : souvent, Windows limite le chemin entier à 259
+/// caractères. Il reste à loger le dossier de travail (ou de la playlist), les
+/// numéros et la fin des fichiers temporaires (« .f616.mp4.part-Frag1234.part »).
+fn title_length(j: &JobRequest, extra: usize) -> usize {
+    let count = |x: &str| x.encode_utf16().count();
+    let playlist = j.subfolder.as_deref().map_or(0, |x| count(&sanitize(x)) + 1);
+    let work = 12 + 7;
+    let used = count(j.dest.trim_end_matches('\\')) + 1 + (work + 28).max(playlist + 10) + 6 + extra;
+    259usize.saturating_sub(used).clamp(20, 120)
+}
+
 fn build_args(j: &JobRequest) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
@@ -1016,6 +1032,12 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     push(&["--ignore-errors"]);
     // Par défaut, yt-dlp saute sans rien dire un morceau introuvable : vidéo trouée.
     push(&["--abort-on-unavailable-fragments"]);
+    // Sans pause, yt-dlp épuise ses 10 essais en une seconde : la moindre coupure
+    // du Wi-Fi ferait perdre le téléchargement. Ainsi, il attend environ deux minutes.
+    push(&["--retry-sleep", "http:exp=1:20", "--retry-sleep", "fragment:exp=1:20"]);
+    push(&["--extractor-retries", "4", "--retry-sleep", "extractor:3"]);
+    // Un direct ne finit pas : il occuperait la file sans jamais donner de vidéo.
+    push(&["--match-filters", "!is_live", "--print", "pre_process:LIVE|%(is_live)s"]);
     push(&[
         "--progress-template",
         "download:PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s",
@@ -1031,19 +1053,20 @@ fn build_args(j: &JobRequest) -> Vec<String> {
 
     // Nom de fichier. Windows le limite à 255 caractères, et certains sites donnent
     // toute la légende comme titre (YouTube s'arrête à 100).
-    let name = match j.template.as_str() {
-        "title_id" => "%(title).120s [%(id)s]",
-        // Chaîne ou date inconnue : rien, plutôt que « NA - ».
-        "channel_title" => "%(uploader|).60s%(uploader& - |)s%(title).120s",
-        "date_title" => "%(upload_date>%Y-%m-%d|)s%(upload_date& - |)s%(title).120s",
-        _ => "%(title).120s",
+    // Chaîne ou date inconnue : rien, plutôt que « NA - ».
+    let (before, after, extra) = match j.template.as_str() {
+        "title_id" => ("", " [%(id)s]", 14),
+        "channel_title" => ("%(uploader|).60s%(uploader& - |)s", "", 63),
+        "date_title" => ("%(upload_date>%Y-%m-%d|)s%(upload_date& - |)s", "", 13),
+        _ => ("", "", 0),
     };
+    let name = format!("{before}%(title).{}s{after}", title_length(j, extra));
     // Un dossier par vidéo : deux du même titre s'écraseraient.
     let mut out = String::from("%(autonumber)s/");
     if let Some(i) = j.index {
         out.push_str(&format!("{i:03} - "));
     }
-    out.push_str(name);
+    out.push_str(&name);
     out.push_str(".%(ext)s");
     // Chemin relatif : yt-dlp tourne dans le dossier de travail. Il remplacerait
     // les « ~ » et « $nom » d'un dossier donné ici.
@@ -1076,6 +1099,10 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         if j.embed_thumbnail && j.container != "webm" {
             push(&["--embed-thumbnail"]);
         }
+        if j.embed_thumbnail && j.container == "mkv" && !(j.section_start.trim().is_empty() && j.section_end.trim().is_empty()) {
+            // Une miniature WebP dans un MKV serait perdue en coupant l'extrait.
+            push(&["--convert-thumbnails", "png"]);
+        }
         if j.subtitles {
             let langs = if j.sub_langs.trim().is_empty() { "fr,en" } else { j.sub_langs.trim() };
             push(&["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--embed-subs"]);
@@ -1092,11 +1119,16 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     // Couper les sponsors décalerait les temps demandés pour un extrait.
     if j.sponsorblock && j.section_start.trim().is_empty() && j.section_end.trim().is_empty() {
         push(&["--sponsorblock-remove", "sponsor,selfpromo,interaction"]);
+        if j.mode == "audio" && j.audio_format == "flac" {
+            // Simplement copié, un FLAC coupé garde la durée d'origine.
+            push(&["--ppa", "ModifyChapters+ffmpeg_o:-c:a flac"]);
+        }
     }
     if !j.rate_limit.trim().is_empty() {
         push(&["-r", j.rate_limit.trim()]);
     }
-    if j.fragments > 1 {
+    // La limite de vitesse vaut pour chaque fragment : à quatre, elle serait quadruplée.
+    if j.fragments > 1 && j.rate_limit.trim().is_empty() {
         push(&["-N", &j.fragments.to_string()]);
     }
     push(&[if j.keep_mtime { "--mtime" } else { "--no-mtime" }]);
@@ -1122,7 +1154,8 @@ fn records_dir() -> PathBuf {
 }
 
 impl WorkDir {
-    fn new(dest: &Path, id: &str) -> Result<WorkDir, String> {
+    /// `probe` : les vidéos iront dans `dest` même, et pas dans un sous-dossier.
+    fn new(dest: &Path, id: &str, probe: bool) -> Result<WorkDir, String> {
         let failed = |e: std::io::Error| format!("Impossible d'écrire dans {} : {e}", dest.display());
         std::fs::create_dir_all(dest).map_err(failed)?;
         // Court : Windows limite souvent un chemin à 260 caractères. Et toujours nouveau :
@@ -1142,9 +1175,11 @@ impl WorkDir {
         let _ = std::fs::create_dir_all(records_dir());
         let _ = std::fs::write(&w.record, w.path.to_string_lossy().as_bytes());
         // « C:\ » accepte les dossiers mais pas les fichiers : le savoir avant de télécharger.
-        let probe = dest.join(format!("{name}.tmp"));
-        std::fs::File::create(&probe).map_err(failed)?;
-        let _ = std::fs::remove_file(probe);
+        if probe {
+            let probe = dest.join(format!("{name}.tmp"));
+            std::fs::File::create(&probe).map_err(failed)?;
+            let _ = std::fs::remove_file(probe);
+        }
         Ok(w)
     }
 
@@ -1273,8 +1308,9 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         return Err("Choisissez un dossier de destination.".into());
     }
     let mut target = PathBuf::from(&job.dest);
-    let work = WorkDir::new(&target, &job.id)?;
-    if let Some(sub) = job.subfolder.as_deref().filter(|x| !x.trim().is_empty()) {
+    let sub = job.subfolder.as_deref().filter(|x| !x.trim().is_empty());
+    let work = WorkDir::new(&target, &job.id, sub.is_none())?;
+    if let Some(sub) = sub {
         target.push(sanitize(sub));
     }
 
@@ -1362,8 +1398,15 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                     }
                 } else if let Some(file) = line.strip_prefix("FILE|") {
                     files.push(file.to_string());
+                    // Une autre vidéo peut suivre, au même format : la compter aussi.
+                    last_format.clear();
+                    p.stream = p.stream.max(2);
                 } else if let Some((n, list)) = line.strip_prefix("LIST|").and_then(|r| r.split_once('|')) {
                     lists.insert(list.to_string(), n.parse().unwrap_or(0));
+                } else if let Some(live) = line.strip_prefix("LIVE|") {
+                    if live == "True" {
+                        errors.push(format!("ERROR: {LIVE}"));
+                    }
                 } else if let Some(rest) = line.strip_prefix("RES|") {
                     let v: Vec<Option<f64>> = rest.split('|').map(num).collect();
                     if let [w, Some(h), fps] = v[..] {
@@ -1411,6 +1454,10 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         let reason = reason(&errors).unwrap_or_else(|| "Échec du téléchargement".into());
         let partial = (planned > files.len())
             .then(|| format!("{} vidéos sur {planned} téléchargées. Dernière erreur : {reason}", files.len()));
+        let no_sponsors = errors
+            .iter()
+            .any(|l| l.starts_with("ERROR") && l.contains("SponsorBlock"))
+            .then(|| "Les sponsors n'ont pas été coupés : le service SponsorBlock ne répond pas.".to_string());
         let mut keep_work = false;
         let result = if is_cancelled() {
             Err(String::new())
@@ -1487,7 +1534,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
             // Annulé trop tard : le fichier est déjà rangé, autant le dire.
             Ok(f) => {
                 p.status = "done".into();
-                p.message = partial;
+                p.message = partial.or(no_sponsors);
                 p.percent = Some(100.0);
                 p.total = std::fs::metadata(&f).ok().map(|m| m.len() as f64).or(p.total);
                 p.file = Some(f.to_string_lossy().into_owned());
@@ -1619,8 +1666,16 @@ fn confirm_close(app: AppHandle) {
     });
 }
 
-/// `exit` arrête tout de suite : les cookies d'une analyse en cours resteraient.
+/// Ferme la fenêtre d'abord : `exit` arrête tout de suite, avant que WebView2 ait
+/// enregistré la session YouTube et les derniers réglages.
 fn quit(app: &AppHandle) {
+    if !app.get_webview_window("main").is_some_and(|w| w.destroy().is_ok()) {
+        leave(app);
+    }
+}
+
+/// Fenêtre fermée. Les cookies d'une analyse en cours resteraient.
+fn leave(app: &AppHandle) {
     session::clean_leftovers();
     app.exit(0);
 }
@@ -1689,7 +1744,7 @@ fn main() {
                     }
                 }
                 // Ne pas laisser tourner l'app pour une fenêtre YouTube restée ouverte.
-                tauri::WindowEvent::Destroyed => quit(w.app_handle()),
+                tauri::WindowEvent::Destroyed => leave(w.app_handle()),
                 _ => {}
             }
         })
@@ -1755,6 +1810,31 @@ mod tests {
         }
     }
 
+    fn job(more: Value) -> JobRequest {
+        let mut v = serde_json::json!({"id": "a", "url": "u", "dest": "C:\\Users\\moi\\Videos", "mode": "video", "quality": "best",
+            "container": "mp4", "compat": false, "audioFormat": "mp3", "audioQuality": "0", "template": "title", "embedThumbnail": false,
+            "embedMetadata": false, "embedChapters": false, "subtitles": false, "subLangs": "", "sponsorblock": false, "cookiesBrowser": "",
+            "rateLimit": "", "fragments": 4, "keepMtime": false, "sectionStart": "", "sectionEnd": ""});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn titles_fit_in_the_folder() {
+        assert_eq!(title_length(&job(serde_json::json!({})), 0), 120);
+        // Un dossier ordinaire ne coupe pas un titre YouTube (100 au plus).
+        assert!(title_length(&job(serde_json::json!({})), 63) >= 100);
+        let long = |n: usize| job(serde_json::json!({"dest": "C:\\".to_string() + &"d".repeat(n)}));
+        assert!(title_length(&long(150), 0) < 100 && title_length(&long(150), 0) + 153 + 54 <= 259);
+        assert_eq!(title_length(&long(300), 0), 20);
+    }
+
+    #[test]
+    fn a_speed_limit_is_not_multiplied() {
+        let has = |more: Value| build_args(&job(more)).contains(&"-N".to_string());
+        assert!(has(serde_json::json!({})) && !has(serde_json::json!({"rateLimit": "2M"})));
+    }
+
     #[test]
     fn folder_names_stay_valid_once_cut() {
         assert_eq!(sanitize(&format!("{} suite du titre", "a".repeat(119))), "a".repeat(119));
@@ -1788,8 +1868,17 @@ mod tests {
         let p = |x: &str| proxy_address(x);
         assert_eq!(p("10.0.0.1:8080").as_deref(), Some("http://10.0.0.1:8080"));
         assert_eq!(p("http=a:1;https=b:2;ftp=c:3").as_deref(), Some("http://b:2"));
-        assert_eq!(p("http=http://a:1").as_deref(), Some("http://a:1"));
+        assert_eq!(p("https=http://a:1").as_deref(), Some("http://a:1"));
+        assert_eq!(p("http=a:1"), None); // rien pour https : connexion directe, comme Windows
         assert_eq!((p(""), p("socks=a:1")), (None, None));
+    }
+
+    #[test]
+    fn a_socks_proxy_works() {
+        // Refusé par le proxy absent, et non parce que l'app ne connaît pas SOCKS.
+        let agent = ureq::AgentBuilder::new().proxy(ureq::Proxy::new("socks5://127.0.0.1:9").unwrap()).build();
+        let e = agent.get("http://example.invalid/").call().unwrap_err().to_string();
+        assert!(!e.contains("feature disabled"), "{e}");
     }
 
     #[test]
@@ -1815,11 +1904,11 @@ mod tests {
     #[test]
     fn a_kept_video_survives_a_retry() {
         let dir = std::env::temp_dir().join(format!("ydl-work-{}", std::process::id()));
-        let first = WorkDir::new(&dir, "abcdefgh123").unwrap();
+        let first = WorkDir::new(&dir, "abcdefgh123", true).unwrap();
         let video = first.path.join("video.mp4");
         std::fs::write(&video, "x").unwrap();
         first.keep();
-        let second = WorkDir::new(&dir, "abcdefgh123").unwrap();
+        let second = WorkDir::new(&dir, "abcdefgh123", true).unwrap();
         assert!(second.path.is_dir() && second.path != video.parent().unwrap());
         drop(second);
         assert!(video.is_file());

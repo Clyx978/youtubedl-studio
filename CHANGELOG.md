@@ -1,5 +1,20 @@
 # Historique des versions
 
+## 1.7.3 — 22 décembre 2026
+
+Corrections après une nouvelle vérification complète par trois relecteurs externes.
+
+- Une courte coupure d'internet ne fait plus perdre les téléchargements en cours : l'app attend et reprend, pendant environ deux minutes.
+- Longues playlists : cocher une vidéo ne fait plus sauter la liste vers d'autres vidéos.
+- Un direct en cours est signalé clairement, au lieu de bloquer la file sur « Préparation… ».
+- Fermer l'app pendant une connexion à YouTube ne fait plus perdre la session précédente.
+- L'installation et les mises à jour marchent aussi derrière un proxy SOCKS.
+- Limite de vitesse respectée aussi pour les vidéos en plusieurs morceaux.
+- Dossier de destination très long : le titre est raccourci pour que Windows accepte le fichier.
+- Playlist dans son propre dossier : la destination « C:\ » marche de nouveau.
+- L'app prévient quand les sponsors n'ont pas pu être coupés. Un FLAC sans sponsors affiche la bonne durée, et un extrait MKV garde sa miniature.
+- Affichage : plus de « 0 % » figé quand la taille est inconnue, détails complets dans une petite fenêtre, options accessibles au clavier, point rouge et messages de mise à jour corrigés.
+
 ## 1.7.2 — 22 décembre 2026
 
 Corrections après une relecture complète, dont trois externes sur les parties critiques.

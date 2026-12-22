@@ -1,6 +1,6 @@
 [package]
 name = "youtubedl-studio"
-version = "1.7.2"
+version = "1.7.3"
 edition = "2021"
 license = "MIT"
 description = "Téléchargeur YouTube local basé sur yt-dlp"
@@ -19,7 +19,7 @@ win32job = "2"
 dirs = "6"
 arboard = "3"
 winreg = "0.56"
-ureq = { version = "2", default-features = false, features = ["native-tls"] }
+ureq = { version = "2", default-features = false, features = ["native-tls", "socks-proxy"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
