@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "youtubedl-studio"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "arboard",
  "dirs 6.0.0",

@@ -122,4 +122,53 @@ function sampleEntries(entries, n = 5) {
   return Array.from({ length: n }, (_, i) => list[Math.floor(((i + 0.5) * list.length) / n)]);
 }
 
-if (typeof module !== "undefined") module.exports = { videoBytes, playlistBytes, chosenFormats, sampleEntries };
+// ---------------------------------------------------------------------------
+// Temps restant de toute la file
+// ---------------------------------------------------------------------------
+/**
+ * Vitesse réelle des dernières minutes, préparation et conversion comprises,
+ * appliquée à ce qui reste. Une vidéo compte pour sa durée. Un échec réduit le
+ * reste sans compter comme du travail fait, sinon il ferait croire à une file
+ * rapide. `sample` rend des secondes, ou null tant qu'il est trop tôt.
+ */
+function queueTimer({ minimum = 20, span = 300 } = {}) {
+  let work = 0, samples = [];
+  const counted = new WeakMap(); // part déjà faite (la barre repart à 0 pour le son)
+  const weights = new WeakMap(); // fixé une fois : la moyenne change quand la file change
+  const begun = new WeakMap();   // début du téléchargement en cours : { now, part }
+  return {
+    forget: (job) => counted.delete(job), // réessayé : tout est à refaire
+    sample(jobs, now) {
+      // PC sorti de veille : ce temps-là ne compte pas. (Fenêtre réduite : un appel par minute.)
+      if (samples.length && now - samples[samples.length - 1].now > 90) samples = [];
+      const durations = jobs.map((j) => j.duration).filter((d) => d > 0);
+      const average = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : 240;
+      let left = 0, running = 0, waiting = 0, longest = 0;
+      for (const j of jobs) {
+        const active = ["starting", "downloading", "processing"].includes(j.status);
+        if (!active && !["queued", "done"].includes(j.status)) continue;
+        if (!weights.has(j)) weights.set(j, j.duration > 0 ? j.duration : average);
+        const weight = weights.get(j), before = counted.get(j) || 0;
+        const part = Math.max(before, j.status === "done" ? 1 : j.status === "queued" ? 0 : Math.min((j.percent || 0) / 100, 0.99));
+        if (part > before) { work += (part - before) * weight; counted.set(j, part); }
+        left += (1 - part) * weight;
+        if (active) running++; else if (j.status === "queued") waiting++;
+        // Une longue vidéo seule à la fin ne va pas plus vite qu'à son propre rythme.
+        if (j.status !== "downloading") { begun.delete(j); continue; }
+        if (!begun.has(j)) begun.set(j, { now, part });
+        const time = now - begun.get(j).now, done = part - begun.get(j).part;
+        if (time >= minimum && done > 0.02) longest = Math.max(longest, (time * (1 - part)) / done);
+      }
+      if (!running && !waiting) { samples = []; return null; }
+      if (!samples.length || now - samples[samples.length - 1].now >= 1) samples.push({ now, work });
+      // Garde assez de travail pour mesurer, même pendant une longue conversion.
+      const enough = Math.max(1, running) * average;
+      while (samples.length > 1 && samples[1].now <= now - span && work - samples[1].work >= enough) samples.shift();
+      const time = now - samples[0].now, done = work - samples[0].work;
+      if (time < minimum || done <= 0 || (time < 60 && done < enough)) return null;
+      return Math.max(longest, (left * time) / done);
+    },
+  };
+}
+
+if (typeof module !== "undefined") module.exports = { queueTimer, videoBytes, playlistBytes, chosenFormats, sampleEntries };

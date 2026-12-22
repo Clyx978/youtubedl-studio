@@ -120,6 +120,7 @@ function showSetup(components, { title, text }) {
 async function runSetup(missing) {
   if (setupRunning) return;
   setupRunning = true;
+  updateCheck++; // ce qui manque n'est pas une mise à jour
   showSetup(missing, {
     title: L("Bienvenue dans YoutubeDL Studio"),
     text: L("Dernière étape : l'app télécharge les composants dont elle a besoin. Ça ne se fait qu'une fois."),
@@ -142,6 +143,7 @@ async function runSetup(missing) {
   }
   setupRunning = false;
   refreshTools();
+  lookForUpdates();
 }
 
 listen("setup-progress", (ev) => {
@@ -494,6 +496,7 @@ $("#btn-account").addEventListener("click", async () => {
 document.addEventListener("click", (e) => { if (e.target.closest("[data-login]")) askLogin(); });
 
 function retryJob(j) {
+  timer.forget(j);
   Object.assign(j, { chain: null, attempt: 0, why: null, told: false, cancelled: false, status: "queued", percent: 0, message: null, stream: 0 });
   renderJob(j);
 }
@@ -736,7 +739,7 @@ $("#btn-download").addEventListener("click", () => {
   if (base.rateLimit === null) { toast(L("Limite de vitesse illisible : écrivez par exemple 5M ou 500K."), "err"); return; }
   let add = [];
   if (info.kind === "video") {
-    add.push({ title: info.title, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: start, sectionEnd: end } });
+    add.push({ title: info.title, duration: info.duration, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: start, sectionEnd: end } });
   } else {
     const seen = new Set();
     [...selected].sort((a, b) => a - b).forEach((i) => {
@@ -745,7 +748,7 @@ $("#btn-download").addEventListener("click", () => {
       if (seen.has(key)) return; // même vidéo deux fois dans la playlist
       seen.add(key);
       add.push({
-        title: e.title, thumb: e.thumbnail,
+        title: e.title, duration: e.duration, thumb: e.thumbnail,
         req: { ...base, url: e.url, item: e.item || null, subfolder: settings.plSubfolder ? info.title : null, index: settings.plNumber ? i + 1 : null },
       });
     });
@@ -757,7 +760,7 @@ $("#btn-download").addEventListener("click", () => {
   if (!add.length) { toast(L("Déjà dans la file d'attente.")); return; }
   add.forEach((a) => {
     const id = uid();
-    jobs.set(id, { id, title: a.title, thumb: a.thumb, mode: settings.mode, status: "queued", percent: 0, req: { ...a.req, id } });
+    jobs.set(id, { id, title: a.title, duration: a.duration, thumb: a.thumb, mode: settings.mode, status: "queued", percent: 0, req: { ...a.req, id } });
   });
   toast(add.length > 1 ? L("{0} téléchargements ajoutés à la file", add.length) : L("Ajouté à la file d'attente"), "ok");
   renderQueue(); pump();
@@ -921,6 +924,23 @@ function renderQueue() {
   }
   updateStats();
 }
+
+// Temps restant de toute la file : un compte à rebours, recalé en douceur chaque
+// seconde sur la vitesse réelle, et d'un coup quand la file change (ajout, annulation).
+const timer = queueTimer();
+let timeLeft = null, timerJobs = 0;
+function updateTimer() {
+  const all = [...jobs.values()], left = timer.sample(all, performance.now() / 1000);
+  const waiting = all.filter((j) => j.status === "queued" || ACTIVE.includes(j.status)).length;
+  // Un seul téléchargement qui se termine ne fait pas sauter l'affichage.
+  const changed = waiting > timerJobs || waiting < timerJobs - (+settings.parallel || 1);
+  timerJobs = waiting;
+  const next = Math.max(0, timeLeft - 1);
+  if (left == null || timeLeft == null || changed || Math.abs(left - next) > left / 3) timeLeft = left;
+  else timeLeft = next + (left - next) / 10;
+  $("#overall-time").textContent = timeLeft == null ? "" : ` · ${L("{0} restantes", fmtDur(Math.max(1, timeLeft)))}`;
+}
+setInterval(updateTimer, 1000);
 
 function updateStats() {
   const all = [...jobs.values()];

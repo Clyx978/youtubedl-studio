@@ -1,5 +1,9 @@
 # Historique des versions
 
+## 1.7.0 — 21 décembre 2026
+
+- Temps restant de toute la file, à côté de la progression globale. C'est un compte à rebours calculé sur la vitesse réelle des dernières minutes : il apparaît après 20 à 60 secondes et suit la file quand vous ajoutez ou annulez des vidéos.
+
 ## 1.6.0 — 21 décembre 2026
 
 - Au lancement, l'app cherche s'il y a une mise à jour (l'app, yt-dlp, FFmpeg ou Deno). S'il y en a une, un point rouge apparaît sur « Mettre à jour » ; passez la souris dessus pour voir laquelle. Rien n'est installé sans votre clic.

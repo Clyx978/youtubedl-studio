@@ -1,6 +1,6 @@
 [package]
 name = "youtubedl-studio"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 license = "MIT"
 description = "Téléchargeur YouTube local basé sur yt-dlp"

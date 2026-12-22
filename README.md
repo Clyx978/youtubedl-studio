@@ -60,7 +60,7 @@ Les téléchargements sont alors liés à ce compte, que YouTube peut limiter ou
 - **Audio** : MP3, M4A, OPUS, FLAC, WAV ou original, débit de 128 à 320 kb/s.
 - Options avancées : miniature et métadonnées intégrées, chapitres, sous-titres (langues au choix), suppression des sponsors (SponsorBlock, sauf dans un extrait), date d'origine, modèle de nom de fichier, session YouTube (vidéos privées ou avec limite d'âge), limite de vitesse, fragments parallèles, nombre de téléchargements simultanés, extrait précis (début → fin).
 - Un fichier déjà présent n'est jamais écrasé : le nouveau s'appelle `Titre (2)`.
-- File d'attente : progression, vitesse, temps restant, annulation, réessai, ouverture du fichier ou du dossier, progression globale.
+- File d'attente : progression, vitesse, temps restant, annulation, réessai, ouverture du fichier ou du dossier, progression et temps restant de toute la file.
 - Bouton « Mettre à jour » pour l'app, yt-dlp, FFmpeg et Deno (à utiliser si YouTube casse quelque chose).
 - Les réglages sont mémorisés.
 
