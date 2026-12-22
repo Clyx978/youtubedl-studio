@@ -86,7 +86,9 @@ const MIN_YTDLP: [u32; 3] = [2025, 11, 12];
 
 /// Version d'un outil : le mot `word` de la première ligne qu'il affiche.
 fn version_of(path: &Path, args: &[&str], word: usize) -> Option<String> {
-    let o = command(path).args(args).output().ok().filter(|o| o.status.success())?;
+    let run = || command(path).args(args).output().ok();
+    // yt-dlp.exe plante parfois au démarrage : un second essai avant de le croire cassé.
+    let o = run().and_then(|o| if o.status.success() { Some(o) } else { run() }).filter(|o| o.status.success())?;
     let l = first_line(&o.stdout);
     Some(l.split_whitespace().nth(word).unwrap_or(&l).to_string())
 }
@@ -128,6 +130,9 @@ fn common_args() -> Vec<String> {
         a.push("--js-runtimes".into());
         a.push(format!("{kind}:{}", path.display()));
     }
+    // Un yt-dlp installé par pip peut ne pas avoir ce module, sans lequel YouTube ne
+    // donne que peu de formats. yt-dlp.exe l'a déjà et ne télécharge rien.
+    a.extend(["--remote-components".into(), "ejs:github".into()]);
     if let Some(dir) = find_tool("ffmpeg").and_then(|p| p.parent().map(Path::to_path_buf)) {
         a.push("--ffmpeg-location".into());
         a.push(dir.to_string_lossy().into_owned());
@@ -571,37 +576,51 @@ fn update_app(app: &AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn update_ytdlp() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let out = command(ytdlp_path()).args(["--ignore-config", "-U"]).output().map_err(|e| e.to_string())?;
-        let mut text = format!(
+async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = update_found_ytdlp();
+        // Celui du PC ne peut pas toujours suivre (Python trop ancien, dossier protégé) :
+        // l'app prend alors sa propre copie, qui passe avant.
+        let current = find_tool("yt-dlp").and_then(|p| version_of(&p, &["--version"], 0));
+        match latest_ytdlp() {
+            Ok(v) if current.is_none_or(|c| numbers(&c) < numbers(&v)) => {
+                install_one(&app, "ytdlp").map(|_| format!("Updated yt-dlp to {v}"))
+            }
+            _ => result,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Met à jour le yt-dlp trouvé, là où il est.
+fn update_found_ytdlp() -> Result<String, String> {
+    let out = command(ytdlp_path()).args(["--ignore-config", "-U"]).output().map_err(|e| e.to_string())?;
+    let mut text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Installé via pip : -U ne fonctionne pas, on passe par pip.
+    if text.to_lowercase().contains("pip") {
+        let py = ytdlp_path()
+            .parent()
+            .and_then(|scripts| scripts.parent())
+            .map(|p| p.join("python.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("python"));
+        let out = command(py)
+            .args(["-m", "pip", "install", "-U", "yt-dlp[default]"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        // Installé via pip : -U ne fonctionne pas, on passe par pip.
-        if text.to_lowercase().contains("pip") {
-            let py = ytdlp_path()
-                .parent()
-                .and_then(|scripts| scripts.parent())
-                .map(|p| p.join("python.exe"))
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| PathBuf::from("python"));
-            let out = command(py)
-                .args(["-m", "pip", "install", "-U", "yt-dlp[default]"])
-                .output()
-                .map_err(|e| e.to_string())?;
-            text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            return if out.status.success() { Ok(text) } else { Err(text) };
-        }
-        if out.status.success() { Ok(text) } else { Err(text) }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        return if out.status.success() { Ok(text) } else { Err(text) };
+    }
+    if out.status.success() { Ok(text) } else { Err(text) }
 }
 
 // ---------------------------------------------------------------------------
@@ -639,7 +658,8 @@ struct MediaInfo {
 struct Format {
     vcodec: Option<String>,
     acodec: Option<String>,
-    res: Option<f64>,
+    res: Option<f64>,  // petit côté
+    long: Option<f64>, // grand côté
     fps: Option<f64>,
     preference: Option<f64>,
     size: Option<f64>,
@@ -652,10 +672,12 @@ fn formats_from(v: &Value) -> Vec<Format> {
     list.iter()
         .map(|f| {
             let n = |k: &str| f.get(k).and_then(Value::as_f64);
+            let sides = || [n("width"), n("height")].into_iter().flatten().filter(|x| *x > 0.0);
             Format {
                 vcodec: s(f, "vcodec"),
                 acodec: s(f, "acodec"),
-                res: [n("width"), n("height")].into_iter().flatten().filter(|x| *x > 0.0).reduce(f64::min),
+                res: sides().reduce(f64::min),
+                long: sides().reduce(f64::max),
                 fps: n("fps"),
                 preference: n("preference"),
                 size: n("filesize").or_else(|| n("filesize_approx")),
@@ -905,6 +927,19 @@ fn video_sort(j: &JobRequest) -> String {
     format!("{res},fps{codecs}")
 }
 
+/// « res » ne regarde que le petit côté : un film très large en 1440p (2560×1072)
+/// passerait pour du 1080p. On limite donc aussi le grand côté, avec de la marge
+/// pour le 2048×1080 (voir `fits` dans ui/size.js). À défaut, comme avant.
+fn video_formats(j: &JobRequest) -> String {
+    match j.quality.parse::<u32>() {
+        Ok(h) => {
+            let max = format!("[width<=?{0}][height<=?{0}]", h * 2);
+            format!("bv*{max}+ba/b{max}/bv*+ba/b")
+        }
+        Err(_) => "bv*+ba/b".into(),
+    }
+}
+
 fn build_args(j: &JobRequest) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
@@ -921,6 +956,8 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         "postprocess:PP|%(progress.status)s|%(progress.postprocessor)s",
         "--print",
         "after_move:FILE|%(filepath)s",
+        "--print",
+        "after_move:LIST|%(n_entries|0)s|%(playlist_id|)s",
         "--print",
         "after_move:RES|%(width)s|%(height)s|%(fps)s",
     ]);
@@ -956,7 +993,7 @@ fn build_args(j: &JobRequest) -> Vec<String> {
             push(&["--embed-thumbnail"]);
         }
     } else {
-        push(&["-f", "bv*+ba/b"]);
+        push(&["-f", &video_formats(j)]);
         push(&["-S", &video_sort(j)]);
         // WEBM refuse H.264 et AAC : MKV en secours. (Pas pour MP4 : yt-dlp y
         // préférerait MKV pour du VP9 ou de l'AV1, que MP4 accepte très bien.)
@@ -1174,6 +1211,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
 
         let mut errors: Vec<String> = Vec::new();
         let mut files: Vec<String> = Vec::new(); // une page peut contenir plusieurs vidéos
+        let mut lists: HashMap<String, usize> = HashMap::new(); // playlist -> vidéos prévues
         let mut last_format = String::new();
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
         let is_cancelled = || map.lock().unwrap().get(&id).map(|r| r.cancelled).unwrap_or(false);
@@ -1216,6 +1254,8 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                     }
                 } else if let Some(file) = line.strip_prefix("FILE|") {
                     files.push(file.to_string());
+                } else if let Some((n, list)) = line.strip_prefix("LIST|").and_then(|r| r.split_once('|')) {
+                    lists.insert(list.to_string(), n.parse().unwrap_or(0));
                 } else if let Some(rest) = line.strip_prefix("RES|") {
                     let v: Vec<Option<f64>> = rest.split('|').map(num).collect();
                     if let [w, Some(h), fps] = v[..] {
@@ -1253,7 +1293,12 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         p.speed = None;
         p.eta = None;
 
+        // Une entrée de la file peut être une playlist entière : dire ce qui y manque.
+        // Reste « terminé », car réessayer reprendrait aussi les vidéos déjà là.
+        let planned: usize = lists.values().sum();
         let reason = reason(&errors).unwrap_or_else(|| "Échec du téléchargement".into());
+        let partial = (planned > files.len())
+            .then(|| format!("{} vidéos sur {planned} téléchargées. Dernière erreur : {reason}", files.len()));
         let mut keep_work = false;
         let result = if is_cancelled() {
             Err(String::new())
@@ -1328,6 +1373,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
             // Annulé trop tard : le fichier est déjà rangé, autant le dire.
             Ok(f) => {
                 p.status = "done".into();
+                p.message = partial;
                 p.percent = Some(100.0);
                 p.total = std::fs::metadata(&f).ok().map(|m| m.len() as f64).or(p.total);
                 p.file = Some(f.to_string_lossy().into_owned());

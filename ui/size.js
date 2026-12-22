@@ -36,6 +36,9 @@ function formatBytes(f, duration) {
 const hasVideo = (f) => f.vcodec !== "none";
 const hasAudio = (f) => f.acodec !== "none";
 
+/** Un film très large en 1440p n'est pas du 1080p (voir `video_formats` dans main.rs). */
+const fits = (f, limit) => limit == null || f.long == null || f.long <= limit * 2;
+
 /** Formats que yt-dlp prendra : [vidéo, audio] ou un seul. */
 function chosenFormats(formats, o) {
   const none = () => [];
@@ -50,7 +53,8 @@ function chosenFormats(formats, o) {
     [f.preference ?? -1], pref(f.res || 0, limit), pref(f.fps),
     ...(vc ? [pref(codecRank(VCODECS, f.vcodec), vl), pref(codecRank(ACODECS, f.acodec), al)] : []),
   ];
-  const video = pickBest(formats.filter(hasVideo), keys);
+  const videos = formats.filter(hasVideo), inside = videos.filter((f) => fits(f, limit));
+  const video = pickBest(inside.length ? inside : videos, keys);
   if (!video) return [];
   if (hasAudio(video)) return [video];
   const audio = pickBest(formats.filter((f) => !hasVideo(f)), keys);
@@ -140,7 +144,10 @@ function queueTimer({ minimum = 20, span = 300 } = {}) {
     forget: (job) => counted.delete(job), // réessayé : tout est à refaire
     sample(jobs, now) {
       // PC sorti de veille : ce temps-là ne compte pas. (Fenêtre réduite : un appel par minute.)
-      if (samples.length && now - samples[samples.length - 1].now > 90) samples = [];
+      if (samples.length && now - samples[samples.length - 1].now > 90) {
+        samples = [];
+        jobs.forEach((j) => begun.delete(j));
+      }
       const durations = jobs.map((j) => j.duration).filter((d) => d > 0);
       const average = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : 240;
       let left = 0, running = 0, waiting = 0, longest = 0;

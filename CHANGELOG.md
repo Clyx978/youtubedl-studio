@@ -1,5 +1,17 @@
 # Historique des versions
 
+## 1.7.1 — 21 décembre 2026
+
+Corrections après une relecture complète par un relecteur externe.
+
+- Films et vidéos très larges : « 1080p » prenait la version 1440p, plus lourde et parfois illisible sur une télé. La qualité choisie est maintenant respectée, et la taille estimée aussi.
+- « Mettre à jour » : si le yt-dlp installé sur le PC ne peut pas être mis à jour, l'app installe sa propre copie. Avant, le point rouge restait et l'app disait « Tout est déjà à jour ».
+- Une playlist ajoutée comme un seul téléchargement indique combien de vidéos ont réussi, et la dernière erreur.
+- Limite de vitesse : un nombre sans unité (« 5 ») est refusé avec une explication, au lieu de limiter à 5 octets par seconde.
+- Le temps restant de la file n'est plus faussé quand le PC sort de veille.
+- Messages clairs pour une vidéo réservée aux membres et quand YouTube limite la connexion.
+- Les voyants du haut se remettent à jour après « Réessayer » sur l'écran d'installation.
+
 ## 1.7.0 — 21 décembre 2026
 
 - Temps restant de toute la file, à côté de la progression globale. C'est un compte à rebours calculé sur la vitesse réelle des dernières minutes : il apparaît après 20 à 60 secondes et suit la file quand vous ajoutez ou annulez des vidéos.

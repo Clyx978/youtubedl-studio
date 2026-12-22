@@ -167,7 +167,8 @@ listen("setup-progress", (ev) => {
 
 $("#setup-retry").addEventListener("click", async () => {
   const t = await invoke("check_tools");
-  if (t.missing.length) runSetup(t.missing); else $("#setup").classList.add("hidden");
+  if (t.missing.length) runSetup(t.missing);
+  else { $("#setup").classList.add("hidden"); refreshTools(); }
 });
 
 async function refreshTools() {
@@ -414,6 +415,8 @@ function explain(msg) {
   if (COOKIES_UNREADABLE.test(m)) return { text: L("Windows empêche de lire la session de ce navigateur. Connectez-vous plutôt directement dans l'app."), login: true };
   if (/confirm your age|age.restricted/i.test(m)) return { text: L("Cette vidéo a une limite d'âge : YouTube demande un compte connecté."), login: true };
   if (/private video|video is private/i.test(m)) return { text: L("Cette vidéo est privée : il faut un compte qui y a accès."), login: true };
+  if (/members.only|join this channel to get access/i.test(m)) return { text: L("Cette vidéo est réservée aux membres de la chaîne : il faut un compte abonné."), login: true };
+  if (/rate.limited by YouTube/i.test(m)) return { text: L("YouTube limite votre connexion après beaucoup de téléchargements. Attendez environ une heure, puis réessayez."), login: false };
   if (/getaddrinfo failed|failed to resolve|network is unreachable/i.test(m)) return { text: L("Pas de connexion internet. Vérifiez-la, puis réessayez."), login: false };
   if (/no space left/i.test(m)) return { text: L("Le disque est plein. Libérez de la place, puis réessayez."), login: false };
   if (/HTTP Error 403/i.test(m)) return { text: L("YouTube a refusé le téléchargement. Cliquez sur « Mettre à jour » en haut, puis réessayez."), login: false };
@@ -709,9 +712,10 @@ function baseRequest() {
 }
 
 // « 5 Mo/s », « 5MB » ou « 2,5M » -> « 5M », la forme de yt-dlp ; null si illisible.
+// L'unité est obligatoire : « 5 » voudrait dire 5 octets par seconde.
 function parseRate(s) {
   if (!s.trim()) return "";
-  const m = s.trim().match(/^(\d+(?:[.,]\d+)?)\s*([kmg]?)(?:i?[bo])?(?:\/s)?$/i);
+  const m = s.trim().match(/^(\d+(?:[.,]\d+)?)\s*([kmg])(?:i?[bo])?(?:\/s)?$/i);
   return m && parseFloat(m[1].replace(",", ".")) > 0 ? m[1].replace(",", ".") + m[2].toUpperCase() : null;
 }
 
@@ -889,6 +893,7 @@ function jobHtml(j) {
       <div class="bar"><span style="width:${pct}%"></span></div>
       <div class="jsub"><span class="st">${esc(statusText(j))}</span><span>${esc(describe(j.req))}${j.mode === "video" && j.status === "done" && j.resolution ? ` · <b>${esc(j.resolution)}</b>` : ""}</span><span class="sp">${esc(right)}</span></div>
       ${j.status === "error" && j.message ? `<div class="err">${esc(explain(j.message).text)}${explain(j.message).login ? `<br><button class="btn small" data-login>${esc(L("Se connecter à YouTube"))}</button>` : ""}</div>` : ""}
+      ${j.status === "done" && j.message ? `<div class="err">${esc(Lmsg(j.message))}</div>` : ""}
     </div>`;
 }
 
