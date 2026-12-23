@@ -55,15 +55,15 @@ Les téléchargements sont alors liés à ce compte, que YouTube peut limiter ou
 
 ## Fonctions
 
-- Lien vers une vidéo, une playlist ou une chaîne. Ctrl+V n'importe où colle et analyse le lien. Un lien YouTube copié est détecté quand vous revenez dans l'app.
+- Lien vers une vidéo, une playlist ou une chaîne, ou recherche YouTube par mots (15 résultats). Ctrl+V n'importe où colle et analyse le lien. Un lien YouTube copié est détecté quand vous revenez dans l'app.
 - Aperçu : miniature, durée, chaîne, qualité maximale disponible, et taille totale estimée selon les choix (vidéo ou playlist).
-- Playlist : liste avec cases à cocher, filtre, Tout / Aucun / Inverser, dossier dédié et numérotation (`001 - Titre`).
+- Playlist : liste avec cases à cocher, filtre, Tout / Aucun / Inverser, dossier dédié et numérotation (`001 - Titre`). Les vidéos déjà téléchargées sont marquées et décochées. « Seulement cette vidéo » pour un lien qui contient les deux.
 - **Vidéo** : qualité de 360p à 4K, format MP4 / MKV / WEBM, mode « Compatibilité maximale » (H.264/AAC).
 - **Audio** : MP3, M4A, OPUS, FLAC, WAV ou original, débit de 128 à 320 kb/s.
 - Options avancées : miniature et métadonnées intégrées, chapitres, sous-titres (langues au choix), suppression des sponsors (SponsorBlock, sauf dans un extrait), date d'origine, modèle de nom de fichier, session YouTube (vidéos privées ou avec limite d'âge), limite de vitesse, fragments parallèles, nombre de téléchargements simultanés, extrait précis (début → fin).
 - Un fichier déjà présent n'est jamais écrasé : le nouveau s'appelle `Titre (2)`.
 - Page avec plusieurs vidéos : seules celles que vous cochez sont téléchargées.
-- File d'attente : progression, vitesse et temps restant de chaque vidéo ; compte à rebours de toute la file, qui suit vos ajouts et annulations ; annulation, réessai, ouverture du fichier ou du dossier.
+- File d'attente : progression, vitesse et temps restant de chaque vidéo ; compte à rebours de toute la file, qui suit vos ajouts et annulations ; annulation, réessai (un par un ou tous les échecs), ouverture du fichier ou du dossier. Avancement dans la barre des tâches. Ce qui n'était pas terminé est proposé au lancement suivant.
 - Le PC ne se met pas en veille tout seul tant qu'un téléchargement est en cours (l'écran peut s'éteindre).
 - Bouton « Mettre à jour » pour l'app, yt-dlp, FFmpeg et Deno (à utiliser si YouTube casse quelque chose).
 - Les réglages sont mémorisés.

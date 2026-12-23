@@ -144,7 +144,7 @@ function queueTimer({ minimum = 20, span = 300 } = {}) {
   const weights = new WeakMap(); // fixé une fois : la moyenne change quand la file change
   const begun = new WeakMap();   // début du téléchargement en cours : { now, part }
   return {
-    forget: (job) => counted.delete(job), // réessayé : tout est à refaire
+    start: (job, part) => counted.set(job, part), // (re)démarré : ce qui est déjà là n'est pas du travail fait maintenant
     sample(jobs, now) {
       // PC sorti de veille : ce temps-là ne compte pas. (Fenêtre réduite : un appel par minute.)
       if (samples.length && now - samples[samples.length - 1].now > 90) {

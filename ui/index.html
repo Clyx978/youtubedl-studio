@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>YoutubeDL Studio</title>
-  <link rel="stylesheet" href="style.css?v=10" />
+  <link rel="stylesheet" href="style.css?v=11" />
 </head>
 <body>
   <div class="bg-glow"></div>
@@ -52,7 +52,7 @@
       <div class="url-bar">
         <svg class="url-icon" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1" /></svg>
         <input id="url" type="text" spellcheck="false" autocomplete="off"
-               placeholder="Collez un lien YouTube : vidéo, playlist ou chaîne…" />
+               placeholder="Lien YouTube ou mots à chercher…" />
         <button class="icon-btn" id="btn-paste" title="Coller (Ctrl+V)">
           <svg viewBox="0 0 24 24"><path d="M9 4h6v3H9zM7 6H5v15h14V6h-2" /></svg>
         </button>
@@ -165,11 +165,11 @@
             <label class="toggle"><input type="checkbox" id="opt-mtime" /><span class="track"><span class="knob"></span></span><span>Date d'origine<small>Date du fichier = date de mise en ligne</small></span></label>
 
             <div class="mini-field" id="sublangs-field">
-              <label>Langues des sous-titres</label>
+              <label for="opt-sublangs">Langues des sous-titres</label>
               <input type="text" id="opt-sublangs" autocomplete="off" placeholder="fr,en" />
             </div>
             <div class="mini-field">
-              <label>Nom des fichiers</label>
+              <label for="opt-template">Nom des fichiers</label>
               <select id="opt-template">
                 <option value="title">Titre</option>
                 <option value="title_id">Titre [id]</option>
@@ -178,21 +178,21 @@
               </select>
             </div>
             <div class="mini-field">
-              <label>Session YouTube <i class="hint" title="Automatique : l'app utilise un navigateur déjà connecté à YouTube (Zen, Firefox…), sinon le compte connecté dans l'app.">?</i></label>
+              <label for="opt-cookies">Session YouTube <i class="hint" title="Automatique : l'app utilise un navigateur déjà connecté à YouTube (Zen, Firefox…), sinon le compte connecté dans l'app.">?</i></label>
               <select id="opt-cookies"></select>
             </div>
             <div class="mini-field">
-              <label>Limite de vitesse</label>
+              <label for="opt-rate">Limite de vitesse</label>
               <input type="text" id="opt-rate" autocomplete="off" placeholder="ex. 5M (vide = illimitée)" />
             </div>
             <div class="mini-field">
-              <label>Fragments en parallèle</label>
+              <label for="opt-frag">Fragments en parallèle <i class="hint" title="Accélère les sites qui envoient la vidéo en petits morceaux (HLS, DASH). Sans effet sur la plupart des vidéos YouTube, envoyées d'un bloc.">?</i></label>
               <select id="opt-frag">
                 <option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="8">8</option>
               </select>
             </div>
             <div class="mini-field">
-              <label>Téléchargements simultanés</label>
+              <label for="opt-parallel">Téléchargements simultanés</label>
               <select id="opt-parallel">
                 <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
               </select>
@@ -225,9 +225,15 @@
           <p class="muted" id="queue-stats">Aucun téléchargement</p>
         </div>
         <div class="queue-actions">
+          <button class="btn small hidden" id="btn-retry-all">Réessayer les échecs</button>
           <button class="btn ghost small" id="btn-cancel-all" title="Annuler tout ce qui est en cours ou en attente">Tout annuler</button>
-          <button class="btn ghost small" id="btn-clear" title="Retirer les téléchargements terminés">Nettoyer</button>
+          <button class="btn ghost small" id="btn-clear" title="Retirer les téléchargements terminés, puis les échecs">Nettoyer</button>
         </div>
+      </div>
+      <div class="clip-banner resume hidden" id="resume">
+        <span id="resume-text"></span>
+        <button class="btn small" id="resume-go">Reprendre</button>
+        <button class="btn ghost small" id="resume-forget">Oublier</button>
       </div>
       <div class="overall hidden" id="overall">
         <div class="bar"><span id="overall-bar"></span></div>
@@ -256,21 +262,21 @@
   </div>
 
   <!-- Connexion à YouTube -->
-  <div class="setup hidden" id="login-modal">
+  <dialog class="setup" id="login-modal" aria-labelledby="login-title">
     <div class="setup-card">
-      <h2>Se connecter à YouTube</h2>
+      <h2 id="login-title">Se connecter à YouTube</h2>
       <p class="muted">La page de connexion de Google va s'ouvrir. L'app ne voit pas votre mot de passe : elle garde seulement la session, sur ce PC.</p>
       <p class="muted">Les téléchargements seront liés à ce compte, et YouTube peut le limiter ou le suspendre s'il y en a beaucoup. Un compte secondaire est conseillé.</p>
       <div class="login-actions">
         <button class="btn" id="login-cancel">Annuler</button>
-        <button class="btn primary" id="login-go">Continuer</button>
+        <button class="btn primary" id="login-go" autofocus>Continuer</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <div class="toasts" id="toasts"></div>
-  <script src="i18n.js?v=4"></script>
-  <script src="size.js?v=4"></script>
-  <script src="app.js?v=14"></script>
+  <div class="toasts" id="toasts" role="status"></div>
+  <script src="i18n.js?v=5"></script>
+  <script src="size.js?v=5"></script>
+  <script src="app.js?v=15"></script>
 </body>
 </html>

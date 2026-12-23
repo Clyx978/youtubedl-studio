@@ -86,12 +86,24 @@ const MIN_YTDLP: [u32; 3] = [2025, 11, 12];
 
 /// Version d'un outil : le mot `word` de la première ligne qu'il affiche.
 fn version_of(path: &Path, args: &[&str], word: usize) -> Option<String> {
+    // Même fichier : même version. Évite de relancer yt-dlp (1 s) à chaque vérification.
+    static KNOWN: Mutex<Vec<(PathBuf, u64, std::time::SystemTime, String)>> = Mutex::new(Vec::new());
+    let id = std::fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    if let Some((len, date)) = id {
+        if let Some(k) = KNOWN.lock().unwrap().iter().find(|k| k.0 == path && k.1 == len && k.2 == date) {
+            return Some(k.3.clone());
+        }
+    }
     let temp = TempDir::new();
     let run = || in_temp(command(path), &temp).args(args).output().ok();
     // yt-dlp.exe plante parfois au démarrage : un second essai avant de le croire cassé.
     let o = run().and_then(|o| if o.status.success() { Some(o) } else { run() }).filter(|o| o.status.success())?;
     let l = first_line(&o.stdout);
-    Some(l.split_whitespace().nth(word).unwrap_or(&l).to_string())
+    let version = l.split_whitespace().nth(word).unwrap_or(&l).to_string();
+    if let Some((len, date)) = id {
+        KNOWN.lock().unwrap().push((path.into(), len, date, version.clone()));
+    }
+    Some(version)
 }
 
 fn at_least(version: &str, min: [u32; 3]) -> bool {
@@ -231,9 +243,12 @@ struct ToolStatus {
 
 fn tool_status() -> ToolStatus {
     // Trop ancien : compté comme absent, l'app installe alors le sien.
-    let ytdlp = find_tool("yt-dlp").and_then(|p| version_of(&p, &["--version"], 0)).filter(|v| at_least(v, MIN_YTDLP));
-    let ffmpeg = find_tool("ffmpeg").and_then(|p| version_of(&p, &["-hide_banner", "-version"], 2));
-    let js_runtime = js_runtime().map(|(k, _)| k.to_string());
+    let (ytdlp, ffmpeg, js_runtime) = std::thread::scope(|s| {
+        let y = s.spawn(|| find_tool("yt-dlp").and_then(|p| version_of(&p, &["--version"], 0)).filter(|v| at_least(v, MIN_YTDLP)));
+        let f = s.spawn(|| find_tool("ffmpeg").and_then(|p| version_of(&p, &["-hide_banner", "-version"], 2)));
+        let j = js_runtime().map(|(k, _)| k.to_string());
+        (y.join().unwrap_or(None), f.join().unwrap_or(None), j)
+    });
     let mut missing = Vec::new();
     if ytdlp.is_none() {
         missing.push("ytdlp".into());
@@ -450,20 +465,30 @@ fn install_one(app: &AppHandle, component: &str) -> Result<(), String> {
 #[tauri::command]
 async fn install_tools(app: AppHandle, components: Vec<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut errors = Vec::new();
-        for c in &components {
-            if let Err(e) = install_one(&app, c) {
+        together(&components, |c| {
+            install_one(&app, c).inspect_err(|e| {
                 let _ = app.emit(
                     "setup-progress",
-                    SetupProgress { component: c.clone(), status: "error".into(), downloaded: 0, total: None, message: Some(e.clone()) },
+                    SetupProgress { component: c.into(), status: "error".into(), downloaded: 0, total: None, message: Some(e.clone()) },
                 );
-                errors.push(e);
-            }
-        }
-        if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+            })
+        })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Installe tout en même temps : le serveur le plus lent ne fait plus attendre les
+/// autres. Sauf l'app, après eux, car elle se ferme. Un échec n'arrête pas le reste.
+fn together(components: &[String], install: impl Fn(&str) -> Result<(), String> + Sync) -> Result<(), String> {
+    let (app, tools): (Vec<_>, Vec<_>) = components.iter().partition(|c| *c == "app");
+    let mut results: Vec<_> = std::thread::scope(|s| {
+        let started: Vec<_> = tools.iter().map(|c| s.spawn(|| install(c))).collect();
+        started.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    results.extend(app.iter().map(|c| install(c)));
+    let errors: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 // ---------------------------------------------------------------------------
@@ -807,13 +832,18 @@ fn reason(errors: &[String]) -> Option<String> {
 }
 
 #[tauri::command]
-async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>) -> Result<MediaInfo, String> {
+async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>, first: Option<u32>) -> Result<MediaInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let session = session::resolve(&app, cookies_browser.as_deref().unwrap_or(""))?;
         let run = || {
             let temp = TempDir::new();
             let mut c = ytdlp(&temp);
-            c.args(["-J", "--flat-playlist", "--no-warnings"]).args(&session.args).arg("--").arg(url.trim());
+            c.args(["-J", "--flat-playlist", "--no-warnings"]).args(&session.args);
+            // Une grande chaîne demande près d'une minute : l'interface propose la suite.
+            if let Some(n) = first {
+                c.args(["-I", &format!(":{n}")]);
+            }
+            c.arg("--").arg(url.trim());
             c.output().map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))
         };
         let mut out = run()?;
@@ -962,6 +992,7 @@ struct Downloads {
     map: Arc<Mutex<HashMap<String, Running>>>,
     asking: Arc<AtomicBool>,  // question « quitter ? » affichée
     closing: Arc<AtomicBool>, // l'app se ferme : ne plus rien lancer
+    partial: Arc<Mutex<HashMap<String, WorkDir>>>, // coupés en route : « Réessayer » les reprend
 }
 
 fn sanitize(name: &str) -> String {
@@ -1018,7 +1049,7 @@ fn video_formats(j: &JobRequest) -> String {
 fn title_length(j: &JobRequest, extra: usize) -> usize {
     let count = |x: &str| x.encode_utf16().count();
     let playlist = j.subfolder.as_deref().map_or(0, |x| count(&sanitize(x)) + 1);
-    let work = 12 + 7;
+    let work = 12 + 28; // « .ydl-1234567 » et « /00001-format/ », format coupé à 20
     let used = count(j.dest.trim_end_matches('\\')) + 1 + (work + 28).max(playlist + 10) + 6 + extra;
     259usize.saturating_sub(used).clamp(20, 120)
 }
@@ -1061,8 +1092,9 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         _ => ("", "", 0),
     };
     let name = format!("{before}%(title).{}s{after}", title_length(j, extra));
-    // Un dossier par vidéo : deux du même titre s'écraseraient.
-    let mut out = String::from("%(autonumber)s/");
+    // Un dossier par vidéo : deux du même titre s'écraseraient. Et par format : une
+    // reprise ne doit jamais continuer le fichier d'un autre format.
+    let mut out = String::from("%(autonumber)s-%(format_id).20s/");
     if let Some(i) = j.index {
         out.push_str(&format!("{i:03} - "));
     }
@@ -1108,6 +1140,7 @@ fn build_args(j: &JobRequest) -> Vec<String> {
             push(&["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--embed-subs"]);
             // Pas de fichiers .vtt à côté de la vidéo.
             push(&["--compat-options", "no-keep-subs"]);
+            push(&["--print", "after_move:SUBS|%(requested_subtitles)j"]);
         }
     }
 
@@ -1200,6 +1233,17 @@ impl Drop for WorkDir {
     }
 }
 
+/// Coupé pendant qu'il prenait plusieurs morceaux à la fois (HLS, DASH), yt-dlp note parfois
+/// un numéro trop grand dans son fichier .ytdl : reprendre sauterait des morceaux sans le dire.
+/// Sans le .part, il refait ce flux du début. Faux si l'un d'eux n'a pas pu être effacé.
+fn restart_unsure(work: &Path) -> bool {
+    let list = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect::<Vec<_>>();
+    list(work).iter().flat_map(|d| list(d)).filter(|f| f.extension().is_some_and(|e| e == "ytdl")).all(|f| {
+        let part = f.with_extension("part");
+        !part.exists() || std::fs::remove_file(part).is_ok()
+    })
+}
+
 /// Efface les dossiers de travail laissés par un arrêt brutal. La liste est relevée
 /// tout de suite, sans ceux des téléchargements à venir ; le reste en arrière-plan,
 /// car un disque réseau absent fait attendre 40 s.
@@ -1261,6 +1305,17 @@ fn place(src: &Path, dir: &Path, stem: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// Sous-titres demandés mais absents : yt-dlp ne le dit que par un avertissement.
+fn missing_subs(found: &str) -> Option<&'static str> {
+    match serde_json::from_str::<Value>(found) {
+        // Une langue absente alors qu'une autre existe est normale. Sans fichier : refusée.
+        Ok(Value::Object(o)) if !o.is_empty() => {
+            o.values().any(|x| x.get("filepath").is_none()).then_some("Le site a refusé des sous-titres : réessayez plus tard si vous en avez besoin.")
+        }
+        _ => Some("Pas de sous-titres dans les langues demandées."),
+    }
+}
+
 fn num(x: &str) -> Option<f64> {
     x.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
@@ -1291,14 +1346,14 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
         }
         m.insert(id.clone(), Running { pid: 0, cancelled: false, group: None });
     }
-    let started = prepare_download(app, state.map.clone(), job).await;
+    let started = prepare_download(app, state.map.clone(), state.partial.clone(), job).await;
     if started.is_err() {
         state.map.lock().unwrap().remove(&id);
     }
     started
 }
 
-async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running>>>, job: JobRequest) -> Result<(), String> {
+async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running>>>, partial: Arc<Mutex<HashMap<String, WorkDir>>>, mut job: JobRequest) -> Result<(), String> {
     let section = trim::Section::parse(&job.section_start, &job.section_end)?;
     let (app2, source) = (app.clone(), job.cookies_browser.clone());
     let session = tauri::async_runtime::spawn_blocking(move || session::resolve(&app2, &source))
@@ -1309,7 +1364,12 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
     }
     let mut target = PathBuf::from(&job.dest);
     let sub = job.subfolder.as_deref().filter(|x| !x.trim().is_empty());
-    let work = WorkDir::new(&target, &job.id, sub.is_none())?;
+    let left = partial.lock().unwrap().remove(&job.id).filter(|w| w.path.is_dir() && w.path.parent() == Some(&target));
+    let resumed = left.is_some();
+    let work = match left {
+        Some(w) => w,
+        None => WorkDir::new(&target, &job.id, sub.is_none())?,
+    };
     if let Some(sub) = sub {
         target.push(sanitize(sub));
     }
@@ -1320,14 +1380,17 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
     // « Original » d'une vidéo muette : yt-dlp laisse la vidéo telle quelle.
     let original = job.mode == "audio" && job.audio_format == "best";
     let args = [session.args.clone(), build_args(&job)].concat();
+    let mut parallel = args.iter().any(|a| a == "-N");
+    job.fragments = 1; // relancé, un morceau à la fois : la reprise est alors exacte
+    let one_by_one = [session.args.clone(), build_args(&job)].concat();
     let (map2, id2, folder) = (map.clone(), id.clone(), work.path.clone());
-    let launch = move || -> Result<(TempDir, Child, mpsc::Receiver<String>), String> {
+    let launch = move |args: &[String]| -> Result<(TempDir, Child, mpsc::Receiver<String>), String> {
         let temp = TempDir::new();
         // Même verrou que « Annuler » : rien ne démarre après lui.
         let mut m = map2.lock().unwrap();
         let running = m.get_mut(&id2).filter(|r| !r.cancelled).ok_or("Annulé")?;
         let mut child = ytdlp(&temp)
-            .args(&args)
+            .args(args)
             .current_dir(&folder)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1344,7 +1407,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         std::thread::spawn(move || lines(stderr).for_each(|l| drop(tx2.send(l))));
         Ok((temp, child, rx))
     };
-    let first = launch()?;
+    let first = launch(&args)?;
 
     std::thread::spawn(move || {
         let _awake = Awake::new();
@@ -1362,8 +1425,26 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         let is_cancelled = || map.lock().unwrap().get(&id).map(|r| r.cancelled).unwrap_or(false);
         let mut running = Some(first);
         let mut retried = false;
+        let mut relaunched = 0;
+        let mut no_subs = None;
+        let mut safe = true; // ce qui est dans le dossier peut être repris
         while let Some((temp, mut child, rx)) = running.take() {
-            for line in rx {
+            let mut received = false; // des données sont arrivées pendant cet essai
+            let mut flowing = false; // un flux est en train d'arriver
+            loop {
+                let line = match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(line) => line,
+                    // yt-dlp réessaie sans rien dire : la vitesse affichée ne vaut plus rien.
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if flowing && p.stage.is_none() {
+                            (p.speed, p.eta) = (None, None);
+                            p.stage = Some("Le site ne répond plus, nouvel essai…".into());
+                            emit(&p);
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                };
                 if let Some(rest) = line.strip_prefix("PROG|") {
                     let f: Vec<&str> = rest.split('|').collect();
                     // Format « NA » : un sous-titre, pas la vidéo ni l'audio.
@@ -1375,6 +1456,9 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                         p.stream += 1;
                     }
                     p.status = "downloading".into();
+                    // « finished » seul : un fichier déjà complet, rien de nouveau.
+                    flowing = f[0] == "downloading";
+                    received |= flowing;
                     p.stage = None;
                     p.downloaded = num(f[1]);
                     p.total = num(f[2]).or_else(|| num(f[3]));
@@ -1391,6 +1475,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                     }
                 } else if let Some(rest) = line.strip_prefix("PP|") {
                     if let Some(("started", pp)) = rest.split_once('|') {
+                        flowing = false;
                         p.status = "processing".into();
                         p.stage = Some(pp_label(pp));
                         p.speed = None;
@@ -1404,6 +1489,8 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                     p.stream = p.stream.max(2);
                 } else if let Some((n, list)) = line.strip_prefix("LIST|").and_then(|r| r.split_once('|')) {
                     lists.insert(list.to_string(), n.parse().unwrap_or(0));
+                } else if let Some(subs) = line.strip_prefix("SUBS|") {
+                    no_subs = no_subs.or(missing_subs(subs));
                 } else if let Some(live) = line.strip_prefix("LIVE|") {
                     if live == "True" {
                         errors.push(format!("ERROR: {LIVE}"));
@@ -1434,9 +1521,18 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
             }
             drop(temp);
             // yt-dlp.exe plante parfois au démarrage, sans rapport avec la vidéo.
-            if !retried && files.is_empty() && errors.iter().any(|l| l.contains(CRASH)) && !is_cancelled() {
+            // Un lien expire après quelques heures, ou est refusé en route (403) : relancer en
+            // demande un nouveau, et yt-dlp reprend ce qui est déjà dans le dossier.
+            let seen = |x: &str| errors.iter().any(|l| l.contains(x));
+            let expired = seen("HTTP Error 403") && (received || !retried) && relaunched < 20;
+            safe = !files.is_empty() || !parallel || !received || restart_unsure(&work.path);
+            if files.is_empty() && safe && (expired || !retried && seen(CRASH)) && !is_cancelled() {
                 retried = true;
-                match launch() {
+                relaunched += 1;
+                p.stream = 0;
+                last_format.clear();
+                parallel &= !expired;
+                match launch(if parallel { &args } else { &one_by_one }) {
                     Ok(again) => {
                         errors.clear();
                         running = Some(again);
@@ -1453,13 +1549,17 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         // Reste « terminé », car réessayer reprendrait aussi les vidéos déjà là.
         let planned: usize = lists.values().sum();
         let reason = reason(&errors).unwrap_or_else(|| "Échec du téléchargement".into());
-        let partial = (planned > files.len())
+        let incomplete = (planned > files.len())
             .then(|| format!("{} vidéos sur {planned} téléchargées. Dernière erreur : {reason}", files.len()));
         let no_sponsors = errors
             .iter()
             .any(|l| l.starts_with("ERROR") && l.contains("SponsorBlock"))
             .then(|| "Les sponsors n'ont pas été coupés : le service SponsorBlock ne répond pas.".to_string());
         let mut keep_work = false;
+        // Coupé pendant le téléchargement, et non par une fusion ratée ou un disque plein.
+        // Ou réessayé trop tôt, avant le retour d'internet : ce qui était gardé le reste.
+        let full = errors.iter().any(|l| l.contains("No space left"));
+        let cut_short = files.is_empty() && (p.status == "downloading" || resumed && p.status == "starting") && !full && safe && !is_cancelled();
         let result = if is_cancelled() {
             Err(String::new())
         } else if files.is_empty() {
@@ -1528,14 +1628,20 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
             }
         };
 
-        if keep_work { work.keep() } else { drop(work) }
+        if keep_work {
+            work.keep()
+        } else if cut_short {
+            partial.lock().unwrap().insert(id.clone(), work);
+        } else {
+            drop(work)
+        }
         let cancelled = map.lock().unwrap().remove(&id).map(|r| r.cancelled).unwrap_or(false);
         p.stage = None;
         match result {
             // Annulé trop tard : le fichier est déjà rangé, autant le dire.
             Ok(f) => {
                 p.status = "done".into();
-                p.message = partial.or(no_sponsors);
+                p.message = incomplete.or(no_sponsors).or(no_subs.map(String::from));
                 p.percent = Some(100.0);
                 p.total = std::fs::metadata(&f).ok().map(|m| m.len() as f64).or(p.total);
                 p.file = Some(f.to_string_lossy().into_owned());
@@ -1585,6 +1691,13 @@ fn kill(pid: u32) {
         return; // déjà fini
     }
     let _ = command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
+}
+
+/// L'échec est retiré de la liste : ce qu'il avait gardé pour « Réessayer » aussi.
+#[tauri::command(async)]
+fn forget_download(state: State<Downloads>, id: String) {
+    let work = state.partial.lock().unwrap().remove(&id);
+    drop(work);
 }
 
 #[tauri::command(async)] // hors du fil principal : l'arrêt prend un instant
@@ -1666,11 +1779,11 @@ fn confirm_close(app: AppHandle) {
             .set_level(rfd::MessageLevel::Warning)
             .set_title("YoutubeDL Studio")
             .set_description(tr([
-                "Des téléchargements sont en cours. Quitter quand même ? Ils seront annulés.",
-                "Downloads are still running. Quit anyway? They will be canceled.",
-                "Hay descargas en curso. ¿Salir de todos modos? Se cancelarán.",
-                "Es laufen noch Downloads. Trotzdem beenden? Sie werden abgebrochen.",
-                "Há downloads em andamento. Sair mesmo assim? Eles serão cancelados.",
+                "Des téléchargements sont en cours. Quitter quand même ? L'app vous proposera de les reprendre au prochain lancement.",
+                "Downloads are still running. Quit anyway? The app will offer to resume them next time.",
+                "Hay descargas en curso. ¿Salir de todos modos? La app te propondrá retomarlas la próxima vez.",
+                "Es laufen noch Downloads. Trotzdem beenden? Die App bietet beim nächsten Start an, sie fortzusetzen.",
+                "Há downloads em andamento. Sair mesmo assim? O app vai propor retomá-los na próxima vez.",
             ]))
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
@@ -1705,6 +1818,7 @@ fn quit(app: &AppHandle) {
 
 /// Fenêtre fermée. Les cookies d'une analyse en cours resteraient.
 fn leave(app: &AppHandle) {
+    app.state::<Downloads>().partial.lock().unwrap().clear();
     session::clean_leftovers();
     app.exit(0);
 }
@@ -1740,6 +1854,7 @@ fn main() {
             session::youtube_logout,
             analyze,
             start_download,
+            forget_download,
             cancel_download,
             pick_folder,
             open_path,
@@ -1803,6 +1918,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unsure_stream_restarts() {
+        let work = std::env::temp_dir().join(format!("ydl-unsure-{}", std::process::id()));
+        let file = |f: &str| work.join("00001-137+140").join(f);
+        std::fs::create_dir_all(file("")).unwrap();
+        for f in ["a.f137.mp4.part", "a.f140.m4a.part", "a.f140.m4a.ytdl", "a.f140.m4a.part-Frag5"] {
+            std::fs::write(file(f), "x").unwrap();
+        }
+        assert!(restart_unsure(&work));
+        assert!(!file("a.f140.m4a.part").exists());
+        assert!(file("a.f137.mp4.part").exists() && file("a.f140.m4a.part-Frag5").exists());
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn missing_subtitles_are_reported() {
+        assert!(missing_subs("NA").is_some() && missing_subs("null").is_some() && missing_subs("{}").is_some());
+        assert!(missing_subs(r#"{"fr":{"ext":"vtt","filepath":"a.vtt"}}"#).is_none());
+        assert!(missing_subs(r#"{"fr":{"filepath":"a.vtt"},"en":{"ext":"vtt"}}"#).unwrap().contains("refusé"));
+    }
+
+    #[test]
     fn the_useful_error_is_shown() {
         let r = |l: &[&str]| reason(&l.iter().map(|x| x.to_string()).collect::<Vec<_>>());
         assert_eq!(r(&["ERROR: Video unavailable", "autre"]).as_deref(), Some("Video unavailable"));
@@ -1826,6 +1962,24 @@ mod tests {
         assert_eq!(numbers("n8.0.1-full_build-www.gyan.dev"), [8, 0, 1]);
         assert!(numbers("1.10.0") > numbers("1.9.3"));
         assert_eq!(numbers("<html>"), [0; 3]);
+    }
+
+    #[test]
+    fn components_install_together_and_the_app_last() {
+        let names = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let log = Mutex::new(Vec::new());
+        let install = |c: &str| {
+            log.lock().unwrap().push(format!("{c} commence"));
+            std::thread::sleep(std::time::Duration::from_millis(if c == "ytdlp" { 300 } else { 150 }));
+            log.lock().unwrap().push(format!("{c} fini"));
+            if c == "app" || c == "deno" { Ok(()) } else { Err(format!("{c} en panne")) }
+        };
+        // Les erreurs gardent l'ordre de la liste, même si la première arrive après.
+        assert_eq!(together(&names(&["app", "ytdlp", "ffmpeg", "deno"]), install), Err("ytdlp en panne\nffmpeg en panne".into()));
+        let log = log.into_inner().unwrap();
+        assert!(log[..3].iter().all(|l| l.ends_with("commence")), "{log:?}");
+        assert_eq!(log[5..], ["ytdlp fini", "app commence", "app fini"]);
+        assert_eq!(together(&names(&["deno"]), |_| Ok(())), Ok(()));
     }
 
     #[test]

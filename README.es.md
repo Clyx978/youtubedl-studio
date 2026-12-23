@@ -53,15 +53,15 @@ Las descargas quedan entonces vinculadas a esa cuenta, que YouTube puede limitar
 
 ## Funciones
 
-- Enlace a un vídeo, una lista o un canal. Ctrl+V en cualquier lugar pega y analiza el enlace. Un enlace de YouTube copiado se detecta al volver a la app.
+- Enlace a un vídeo, una lista o un canal, o búsqueda en YouTube por palabras (15 resultados). Ctrl+V en cualquier lugar pega y analiza el enlace. Un enlace de YouTube copiado se detecta al volver a la app.
 - Vista previa: miniatura, duración, canal, mejor calidad disponible y tamaño total estimado según tus opciones (vídeo o lista).
-- Lista: casillas, filtro, Todo / Nada / Invertir, carpeta propia y numeración (`001 - Título`).
+- Lista: casillas, filtro, Todo / Nada / Invertir, carpeta propia y numeración (`001 - Título`). Los vídeos ya descargados se señalan y quedan desmarcados. «Solo este vídeo» para un enlace que contiene ambos.
 - **Vídeo**: de 360p a 4K, MP4 / MKV / WEBM, modo «Compatibilidad máxima» (H.264/AAC).
 - **Audio**: MP3, M4A, OPUS, FLAC, WAV u original, de 128 a 320 kb/s.
 - Opciones avanzadas: miniatura y metadatos incluidos, capítulos, subtítulos, eliminación de patrocinios (SponsorBlock, salvo en fragmentos), fecha original, plantilla de nombre, sesión de YouTube (vídeos privados o con restricción de edad), límite de velocidad, fragmentos en paralelo, número de descargas simultáneas, fragmento preciso (inicio → fin).
 - Un archivo que ya existe nunca se sobrescribe: el nuevo se llama `Título (2)`.
 - Página con varios vídeos: solo se descargan los que marcas.
-- Cola: progreso, velocidad y tiempo restante de cada vídeo; cuenta atrás de toda la cola, que se adapta cuando añades o cancelas; cancelar, reintentar, abrir el archivo o la carpeta.
+- Cola: progreso, velocidad y tiempo restante de cada vídeo; cuenta atrás de toda la cola, que se adapta cuando añades o cancelas; cancelar, reintentar (uno a uno o todos los fallos), abrir el archivo o la carpeta. Progreso en la barra de tareas. Lo que no había terminado se propone al abrir de nuevo la app.
 - El PC no se suspende solo mientras haya una descarga en curso (la pantalla puede apagarse).
 - Los ajustes se recuerdan.
 

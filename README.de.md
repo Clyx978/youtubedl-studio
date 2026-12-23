@@ -53,16 +53,16 @@ Downloads sind dann mit diesem Konto verknüpft, das YouTube bei Missbrauch eins
 
 ## Funktionen
 
-- Link zu einem Video, einer Playlist oder einem Kanal. Strg+V an beliebiger Stelle fügt den Link ein und analysiert ihn. Ein kopierter YouTube-Link wird erkannt, wenn Sie zur App zurückkehren.
+- Link zu einem Video, einer Playlist oder einem Kanal, oder YouTube-Suche nach Wörtern (15 Ergebnisse). Strg+V an beliebiger Stelle fügt den Link ein und analysiert ihn. Ein kopierter YouTube-Link wird erkannt, wenn Sie zur App zurückkehren.
 - Vorschau: Vorschaubild, Dauer, Kanal, beste verfügbare Qualität und geschätzte Gesamtgröße je nach Auswahl (Video oder Playlist).
-- Playlist: Liste mit Kontrollkästchen, Filter, Alle / Keine / Umkehren, eigener Ordner und Nummerierung (`001 - Titel`).
+- Playlist: Liste mit Kontrollkästchen, Filter, Alle / Keine / Umkehren, eigener Ordner und Nummerierung (`001 - Titel`). Bereits heruntergeladene Videos sind gekennzeichnet und nicht angekreuzt. „Nur dieses Video“ für einen Link, der beides enthält.
 - **Video**: 360p bis 4K, MP4 / MKV / WEBM, Modus „Maximale Kompatibilität“ (H.264/AAC).
 - **Audio**: MP3, M4A, OPUS, FLAC, WAV oder Original, 128 bis 320 kb/s.
 - Erweiterte Optionen: eingebettetes Vorschaubild und Metadaten, Kapitel, Untertitel, Entfernen von Sponsoren (SponsorBlock, nicht bei Ausschnitten), Originaldatum, Vorlage für Dateinamen, YouTube-Sitzung (private oder altersbeschränkte Videos), Tempolimit, parallele Fragmente, Anzahl gleichzeitiger Downloads, genauer Ausschnitt (Anfang → Ende).
 - Eine vorhandene Datei wird nie überschrieben: Die neue heißt `Titel (2)`.
 - Seite mit mehreren Videos: Nur die angekreuzten werden heruntergeladen.
-- Warteschlange: Fortschritt, Geschwindigkeit und Restzeit für jedes Video; Countdown für die ganze Warteschlange, der sich beim Hinzufügen oder Abbrechen anpasst; abbrechen, erneut versuchen, Datei oder Ordner öffnen.
-- Der PC geht nicht von selbst in den Ruhezustand, solange ein Download läuft (der Bildschirm darf ausgehen).
+- Warteschlange: Fortschritt, Geschwindigkeit und Restzeit für jedes Video; Countdown für die ganze Warteschlange, der sich beim Hinzufügen oder Abbrechen anpasst; abbrechen, erneut versuchen (einzeln oder alle Fehler), Datei oder Ordner öffnen. Fortschritt in der Taskleiste. Was nicht fertig war, wird beim nächsten Start angeboten.
+- Der PC geht nicht von selbst in den Energiesparmodus, solange ein Download läuft (der Bildschirm darf ausgehen).
 - Die Einstellungen werden gespeichert.
 
 ## Selbst kompilieren

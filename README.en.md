@@ -53,15 +53,15 @@ Downloads are then linked to this account, which YouTube may limit or suspend in
 
 ## Features
 
-- Link to a video, playlist or channel. Ctrl+V anywhere pastes and analyzes the link. A copied YouTube link is detected when you come back to the app.
+- Link to a video, playlist or channel, or a YouTube search by words (15 results). Ctrl+V anywhere pastes and analyzes the link. A copied YouTube link is detected when you come back to the app.
 - Preview: thumbnail, duration, channel, best available quality, and estimated total size based on your choices (video or playlist).
-- Playlist: list with checkboxes, filter, All / None / Invert, separate folder and numbering (`001 - Title`).
+- Playlist: list with checkboxes, filter, All / None / Invert, separate folder and numbering (`001 - Title`). Videos you already downloaded are marked and unticked. “Only this video” for a link that holds both.
 - **Video**: 360p to 4K, MP4 / MKV / WEBM, “Maximum compatibility” mode (H.264/AAC).
 - **Audio**: MP3, M4A, OPUS, FLAC, WAV or original, 128 to 320 kb/s.
 - Advanced options: embedded thumbnail and metadata, chapters, subtitles, sponsor removal (SponsorBlock, except in clips), original date, file name template, YouTube session (private or age-restricted videos), speed limit, parallel fragments, number of simultaneous downloads, precise clip (start → end).
 - An existing file is never overwritten: the new one is named `Title (2)`.
 - Page with several videos: only the ones you tick are downloaded.
-- Queue: progress, speed and time left for each video; live countdown for the whole queue, which follows what you add or cancel; cancel, retry, open file or folder.
+- Queue: progress, speed and time left for each video; live countdown for the whole queue, which follows what you add or cancel; cancel, retry (one by one or all failures), open file or folder. Progress on the taskbar. What was not finished is offered at the next launch.
 - The PC does not go to sleep on its own while a download is running (the screen can turn off).
 - Settings are remembered.
 

@@ -39,7 +39,9 @@ lang = LANGS.includes(settings.lang) ? settings.lang : systemLang();
 const defaultSubs = () => ({ en: "en", pt: "pt,pt-BR,en" }[lang] || `${lang},en`);
 settings.subLangs ||= defaultSubs();
 collectStatic(); translateStatic();
-function save() { localStorage.setItem("ytdl-settings", JSON.stringify(settings)); }
+function save() { store("ytdl-settings", settings); }
+/** Stockage plein : l'app oublie, mais marche quand même. */
+function store(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* plein */ } }
 function safeParse(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
 
 // ---------------------------------------------------------------------------
@@ -47,6 +49,7 @@ function safeParse(s) { try { return JSON.parse(s) || {}; } catch { return {}; }
 // ---------------------------------------------------------------------------
 let info = null;          // résultat de l'analyse
 let selected = new Set(); // index sélectionnés (playlist)
+let touched = false;      // sélection modifiée à la main : ne plus la recalculer
 let filter = "";
 let known = new Map();    // playlist : vidéos analysées pour estimer la taille
 let sampling = false;
@@ -77,6 +80,14 @@ function fmtEta(s) { if (s == null) return ""; return s < 60 ? `${Math.round(s)}
 // Un vrai titre ne se traduit pas, même s'il ressemble à un texte de l'app.
 const titleText = (t) => (t === "Sans titre" ? L(t) : String(t ?? ""));
 const isUrl = (s) => /^https?:\/\/\S+$/i.test((s || "").trim());
+// Mots à chercher sur YouTube, et pas un lien mal écrit (« youtu.be/… », « htp://… ») ni un texte copié par erreur.
+const isSearch = (s) => s.length <= 200 && !/\n|:\/\/|^https?:|^www\.|^\S+\.[a-z]{2,}\/\S*$|youtu(\.be|be\.com)(\/|$)|[?&](v|list)=/i.test(s);
+// Numéro d'une vidéo YouTube, quelle que soit la forme de son lien.
+const videoId = (url) => /^https?:\/\/(?:(?:www|m|music)\.)?(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|live\/)|youtu\.be\/)([\w-]{11})(?![\w-])/i.exec(url)?.[1];
+// Lien vers une vidéo et une liste à la fois : la vidéo seule.
+const onlyVideo = (url) => (/[?&]list=/.test(url) && videoId(url) ? `https://www.youtube.com/watch?v=${videoId(url)}` : "");
+// « Mix » : des centaines de vidéos que YouTube ajoute tout seul au lien. (RDCLAK : une vraie playlist de YouTube Music.)
+const MIX = /[?&]list=RD(?!CLAK)/;
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
 // Adresse d'image sans caractère qui permettrait de sortir de url('…').
@@ -103,6 +114,7 @@ const COMPONENTS = {
   app: { name: "YoutubeDL Studio", desc: "L'app se ferme puis se rouvre toute seule", size: 2 },
 };
 let setupRunning = false;
+let toolsMissing = false; // premier lancement, tant que tout n'est pas installé
 
 function showSetup(components, { title, text }) {
   $("#setup-title").textContent = title;
@@ -119,8 +131,8 @@ function showSetup(components, { title, text }) {
 
 async function runSetup(missing) {
   if (setupRunning) return;
-  setupRunning = true;
-  updateCheck++; // ce qui manque n'est pas une mise à jour
+  setupRunning = toolsMissing = true;
+  updateCheck++; // une vérification en cours ne vaut plus rien
   showSetup(missing, {
     title: L("Bienvenue dans YoutubeDL Studio"),
     text: L("Dernière étape : l'app télécharge les composants dont elle a besoin. Ça ne se fait qu'une fois."),
@@ -134,16 +146,14 @@ async function runSetup(missing) {
       blocked = true;
       throw L("{0} : installé, mais ne se lance pas. Un antivirus l'a peut-être bloqué : autorisez YoutubeDL Studio, puis réessayez.", left.map((c) => COMPONENTS[c].name).join(", "));
     }
-    $("#setup").classList.add("hidden");
-    toast(L("Tout est prêt ! Collez un lien pour commencer."), "ok");
+    ready();
   } catch (err) {
     $("#setup-error").textContent = blocked ? err : `${Lmsg(err)}\n\n${L("Vérifiez votre connexion internet puis réessayez.")}`;
     $("#setup-error").classList.remove("hidden");
     $("#setup-retry").classList.remove("hidden");
   }
   setupRunning = false;
-  refreshTools();
-  lookForUpdates();
+  refreshTools().then(lookForUpdates);
 }
 
 listen("setup-progress", (ev) => {
@@ -165,10 +175,17 @@ listen("setup-progress", (ev) => {
   }
 });
 
+function ready() {
+  toolsMissing = false;
+  $("#setup").classList.add("hidden");
+  toast(L("Tout est prêt ! Collez un lien pour commencer."), "ok");
+  if (isUrl(urlInput.value)) analyze(); // lien collé pendant l'installation
+}
+
 $("#setup-retry").addEventListener("click", async () => {
   const t = await invoke("check_tools");
   if (t.missing.length) runSetup(t.missing);
-  else { $("#setup").classList.add("hidden"); refreshTools(); lookForUpdates(); }
+  else { ready(); refreshTools().then(lookForUpdates); }
 });
 
 async function refreshTools() {
@@ -193,8 +210,9 @@ function renderUpdateBtn() {
   $("#btn-update").title = updates.length ? L("Mise à jour disponible : {0}", updates.join(", "))
     : `${appVersion ? `YoutubeDL Studio ${appVersion} — ` : ""}${L("Mettre à jour yt-dlp, FFmpeg, Deno et l'app")}`;
 }
-/** Silencieuse : sans internet, l'app marche comme d'habitude. */
+/** Silencieuse : sans internet, l'app marche comme d'habitude. Après refreshTools, qui vient de lire les versions. */
 async function lookForUpdates() {
+  if (setupRunning) return; // ce qui manque n'est pas une mise à jour
   const run = ++updateCheck;
   const u = await invoke("check_updates", { withYtdlp: true }).catch(() => null);
   if (!u || run !== updateCheck) return;
@@ -243,8 +261,8 @@ async function updateAll() {
     }
   } catch (err) { errors.push(Lmsg(err)); }
   setupRunning = false;
-  lookForUpdates();
   await refreshTools();
+  lookForUpdates();
   if (!$("#setup").classList.contains("hidden")) {
     $("#setup-error").textContent = errors.join("\n");
     $("#setup-error").classList.remove("hidden");
@@ -260,24 +278,30 @@ $("#setup-close").addEventListener("click", () => { $("#setup").classList.add("h
 const urlInput = $("#url");
 let analysis = 0; // numéro de la dernière analyse : une réponse plus ancienne est ignorée
 
+// Vidéos retirées de YouTube, que la playlist garde : les cocher donnerait des échecs.
+const GONE = /^\[(Private|Deleted) video\]$/;
+const entryKey = (e) => `${e.item || ""} ${e.url}`;
+const FIRST = 500; // une grande chaîne demande près d'une minute : la suite se charge à la demande
+
 async function analyze() {
-  const url = urlInput.value.trim();
+  const url = urlInput.value.trim(), words = isUrl(url) ? "" : url;
   if (!url) { urlInput.focus(); return; }
-  if (!isUrl(url)) { toast(L("Ce n'est pas un lien valide (il doit commencer par http)."), "err"); return; }
+  if (words && !isSearch(words)) { toast(L("Ce n'est pas un lien valide (il doit commencer par http)."), "err"); return; }
   const btn = $("#btn-analyze");
+  if (url === analyzedUrl && btn.disabled) return; // déjà en cours
+  if (toolsMissing) return; // yt-dlp pas encore là : analysé juste après
   const run = ++analysis;
   btn.classList.add("loading"); btn.disabled = true;
   hideClip();
   analyzedUrl = url;
   info = null; lastError = null; known = new Map(); sampling = false; renderPreviewLoading(); updateDownloadBtn();
   try {
-    const found = await analyzeWithSession(url);
+    const found = await analyzeWithSession(words ? `ytsearch15:${words}` : (MIX.test(url) && onlyVideo(url)) || url, FIRST);
     if (run !== analysis) return;
-    info = found;
-    selected = new Set(info.entries.map((_, i) => i));
-    filter = "";
+    info = { ...found, words };
+    touched = false; filter = "";
     renderPreview();
-    if (info.kind === "playlist") refineSize(run);
+    if (info.kind === "playlist" && !words) refineSize(run);
   } catch (err) {
     if (run === analysis) renderPreviewError(String(err));
   } finally {
@@ -285,6 +309,27 @@ async function analyze() {
     btn.classList.remove("loading"); btn.disabled = false;
     updateDownloadBtn(); updateAvailability();
   }
+}
+
+/** Le reste d'une longue liste. Elle reste utilisable pendant ce temps : ne rien perdre de ce qui y a été fait. */
+async function loadAll() {
+  const run = analysis, old = info;
+  let found;
+  old.loading = true; renderCounts();
+  try { found = await analyzeWithSession(analyzedUrl); } catch (err) { if (run === analysis) toast(explain(String(err)).text, "err"); }
+  if (run !== analysis) return;
+  old.loading = false;
+  if (found) {
+    const line = old.entries[document.activeElement.closest(".pl-item")?.dataset.i];
+    const had = new Set(old.entries.map(entryKey)), on = new Set([...selected].map((i) => entryKey(old.entries[i])));
+    const most = selected.size > byDefault().size * 0.9; // sinon, l'utilisateur choisit : ne pas cocher la suite
+    info = { ...old, entries: found.entries, all: true };
+    const rest = byDefault();
+    selected = new Set(info.entries.flatMap((e, i) => ((had.has(entryKey(e)) ? on.has(entryKey(e)) : most && rest.has(i)) ? [i] : [])));
+    renderPlaylistItems();
+    if (line) $(`.pl-item[data-i="${info.entries.findIndex((e) => entryKey(e) === entryKey(line))}"] .check`)?.focus({ preventScroll: true });
+  }
+  renderCounts();
 }
 
 // Une playlist ne donne que les durées : analyser quelques vidéos, l'une après
@@ -319,7 +364,10 @@ function updateSize() {
   $$(".size-now").forEach((el) => { el.textContent = bytes ? `≈ ${fmtBytes(bytes)}` : ""; });
   $$(".tag.size-now").forEach((el) => el.classList.toggle("hidden", !bytes));
   $("#size-line").classList.toggle("hidden", !bytes);
-  $("#size-note").textContent = sampling ? ` · ${L("calcul plus précis en cours…")}` : "";
+  const clip = bytes && info.kind === "video" && ($("#opt-start").value.trim() || $("#opt-end").value.trim());
+  // « best » : la piste telle que le site l'envoie, avant sa conversion.
+  $("#size-note").textContent = sampling ? ` · ${L("calcul plus précis en cours…")}`
+    : clip ? ` · ${L("la vidéo entière est d'abord téléchargée (≈ {0})", fmtBytes(videoBytes(info, { ...settings, audioFormat: "best" })))}` : "";
 }
 
 $("#btn-analyze").addEventListener("click", analyze);
@@ -347,9 +395,11 @@ async function pasteFromClipboard() {
   if (!text) { try { text = await navigator.clipboard.readText(); } catch { /* rien */ } }
   text = text.trim();
   if (!text) { toast(L("Le presse-papiers est vide.")); return; }
-  if (!isUrl(text)) { toast(L("Ce n'est pas un lien valide (il doit commencer par http)."), "err"); return; }
+  if (!isUrl(text) && !isSearch(text)) { toast(L("Ce n'est pas un lien valide (il doit commencer par http)."), "err"); return; }
   urlInput.value = text;
-  analyze();
+  if (isUrl(text)) { analyze(); return; }
+  // Des mots : rien ne part sur internet sans Entrée, le presse-papiers peut contenir un mot de passe.
+  urlInput.dispatchEvent(new Event("input")); urlInput.focus();
 }
 $("#btn-paste").addEventListener("click", pasteFromClipboard);
 
@@ -394,15 +444,17 @@ $("#clip-dismiss").addEventListener("click", hideClip);
 const preview = $("#preview");
 const emptyState = preview.firstElementChild;
 
+const waitText = () => L("L'analyse continue… Une grande playlist ou une connexion lente prend plus de temps.");
 function renderPreviewLoading() {
   preview.className = "preview filled";
   preview.innerHTML = `
-    <div class="skeleton">
+    <div class="skeleton" role="status">
       <div class="sk" style="width:220px;aspect-ratio:16/9;border-radius:12px"></div>
       <div style="flex:1;display:flex;flex-direction:column;gap:10px;padding-top:4px">
         <div class="sk" style="height:18px;width:85%"></div>
         <div class="sk" style="height:18px;width:60%"></div>
         <div class="sk" style="height:13px;width:35%;margin-top:6px"></div>
+        <p class="wait" id="wait">${esc(waitText())}</p>
       </div>
     </div>`;
 }
@@ -426,6 +478,10 @@ function explain(msg) {
   if (/getaddrinfo failed|failed to resolve|network is unreachable/i.test(m)) return { text: L("Pas de connexion internet. Vérifiez-la, puis réessayez."), login: false };
   if (/no space left/i.test(m)) return { text: L("Le disque est plein. Libérez de la place, puis réessayez."), login: false };
   if (/HTTP Error 403/i.test(m)) return { text: L("YouTube a refusé le téléchargement. Cliquez sur « Mettre à jour » en haut, puis réessayez."), login: false };
+  if (/HTTP Error 429|too many requests/i.test(m)) return { text: L("Ce site reçoit trop de demandes de votre connexion. Attendez quelques minutes, puis réessayez."), login: false };
+  if (/in your country|from your location|geo.?restrict/i.test(m)) return { text: L("Cette vidéo n'est pas disponible dans votre pays. Si vous utilisez un VPN, essayez sans."), login: false };
+  if (/premieres? (in|will)|live event will begin/i.test(m)) return { text: L("Cette vidéo n'est pas encore diffusée. Réessayez une fois la diffusion terminée."), login: false };
+  if (/(video|recording) (is )?(un|not |no longer |isn.t )available|video has been removed|(playlist|channel) does not exist|Incomplete YouTube ID|page: HTTP Error 404/i.test(m)) return { text: L("Vidéo ou playlist introuvable : elle a sans doute été supprimée, ou le lien est incomplet."), login: false };
   return { text: Lmsg(m), login: false };
 }
 
@@ -445,20 +501,21 @@ async function sessionChain() {
   return list.includes(lastGood) ? [lastGood, ...list.filter((s) => s !== lastGood)] : list;
 }
 
-async function analyzeWithSession(url) {
-  let first;
+async function analyzeWithSession(url, first = null) {
+  let why;
+  const run = analysis;
   for (const source of await sessionChain()) {
     try {
-      const r = await invoke("analyze", { url, cookiesBrowser: source || null });
+      const r = await invoke("analyze", { url, cookiesBrowser: source || null, first });
       lastGood = source;
       return r;
     } catch (err) {
-      if (!explain(err).login) throw err; // vidéo supprimée, pas d'internet… : inutile d'insister
+      if (run !== analysis || !explain(err).login) throw err; // lien changé, vidéo supprimée, pas d'internet… : inutile d'insister
       // Un navigateur illisible n'explique rien si les autres essais échouent autrement.
-      if (!first || COOKIES_UNREADABLE.test(first)) first = err;
+      if (!why || COOKIES_UNREADABLE.test(why)) why = err;
     }
   }
-  throw first;
+  throw why;
 }
 
 function renderSession(browsers) {
@@ -478,10 +535,11 @@ async function refreshAccount() {
   renderSession();
 }
 
-const askLogin = () => $("#login-modal").classList.remove("hidden");
-$("#login-cancel").addEventListener("click", () => $("#login-modal").classList.add("hidden"));
+const loginModal = $("#login-modal");
+const askLogin = () => loginModal.showModal();
+$("#login-cancel").addEventListener("click", () => loginModal.close());
 $("#login-go").addEventListener("click", async () => {
-  $("#login-modal").classList.add("hidden");
+  loginModal.close();
   let ok = false;
   try { ok = await invoke("youtube_login"); } catch (err) { toast(Lmsg(err), "err"); return; }
   if (ok) {
@@ -493,7 +551,7 @@ $("#login-go").addEventListener("click", async () => {
   toast(L("Connecté à YouTube."), "ok");
   for (const j of jobs.values()) if (j.status === "error" && explain(j.message).login) retryJob(j);
   pump();
-  if (!info && isUrl(urlInput.value)) analyze();
+  if (!info && (analyzedUrl || isUrl(urlInput.value))) analyze();
 });
 $("#btn-account").addEventListener("click", async () => {
   if (!loggedIn) { askLogin(); return; }
@@ -505,7 +563,7 @@ $("#btn-account").addEventListener("click", async () => {
 document.addEventListener("click", (e) => { if (e.target.closest("[data-login]")) askLogin(); });
 
 function retryJob(j) {
-  timer.forget(j);
+  timer.start(j, 0);
   Object.assign(j, { chain: null, attempt: 0, why: null, told: false, cancelled: false, status: "queued", percent: 0, message: null, stream: 0 });
   renderJob(j);
 }
@@ -517,7 +575,7 @@ function renderPreviewError(msg) {
   preview.innerHTML = `
     <div class="empty-state">
       <div class="empty-art" style="background:rgba(248,113,113,.1)"><svg class="err-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h0"/></svg></div>
-      <p><b>${esc(L("Impossible d'analyser ce lien"))}</b></p>
+      <p><b>${esc(isUrl(analyzedUrl) ? L("Impossible d'analyser ce lien") : L("La recherche a échoué"))}</b></p>
       <p class="muted" style="max-width:460px;user-select:text">${esc(ex.text)}</p>
       ${ex.login ? `<div class="login-actions"><button class="btn primary small" data-login>${esc(L("Se connecter à YouTube"))}</button></div>` : ""}
     </div>`;
@@ -530,7 +588,7 @@ function renderPreview() {
     const top = info.heights[0];
     const tags = [];
     if (top) tags.push(`<span class="tag hl">${esc(L("Jusqu'à {0}", top >= 4320 ? "8K" : top >= 2160 ? "4K" : top + "p"))}</span>`);
-    tags.push(`<span class="tag size-now hidden"></span>`);
+    tags.push(`<span class="tag size-now hidden"></span>`, `<span class="tag got hidden" id="got">✓ ${esc(L("Déjà téléchargée"))}</span>`);
     preview.innerHTML = `
       <div class="video-card">
         <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')">
@@ -542,15 +600,17 @@ function renderPreview() {
           <div class="tags">${tags.join("")}</div>
         </div>
       </div>`;
+    markDone();
   } else {
-    const total = info.entries.reduce((a, e) => a + (e.duration || 0), 0);
+    const only = onlyVideo(analyzedUrl), title = esc(info.words ? L("Résultats pour « {0} »", info.words) : titleText(info.title));
     preview.innerHTML = `
-      <div class="playlist">
+      <div class="playlist ${info.words ? "search" : ""}">
         <div class="pl-head">
-          <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')"><div class="badge">${info.entries.length}<br><small>${L("vidéos")}</small></div></div>
+          <div class="thumb" style="background-image:url('${thumb(info.thumbnail)}')"><div class="badge" id="pl-badge"></div></div>
           <div class="vinfo">
-            <h3 title="${esc(titleText(info.title))}">${esc(titleText(info.title))}</h3>
-            <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span>${L("{0} vidéos", info.entries.length)}</span>${total ? `<span>${L("{0} au total", fmtDur(total))}</span>` : ""}<span class="size-now"></span></div>
+            <h3 title="${title}">${title}</h3>
+            <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span id="pl-count"></span><span id="pl-total"></span><span class="size-now"></span></div>
+            <div class="pl-more">${only ? `<button class="btn small" id="pl-only">${esc(L("Seulement cette vidéo"))}</button>` : ""}<button class="btn small" id="pl-all"></button></div>
           </div>
         </div>
         <div class="pl-tools">
@@ -561,39 +621,67 @@ function renderPreview() {
           <button class="btn ghost small" id="sel-invert">${L("Inverser")}</button>
         </div>
         <div class="pl-list" id="pl-list"></div>
-        <div class="pl-opts">
+        <div class="pl-opts ${info.words ? "hidden" : ""}">
           <label class="toggle"><input type="checkbox" id="pl-sub" ${settings.plSubfolder ? "checked" : ""}/><span class="track"><span class="knob"></span></span><span>${L("Dossier dédié")}<small>${L("Au nom de la playlist")}</small></span></label>
           <label class="toggle"><input type="checkbox" id="pl-num" ${settings.plNumber ? "checked" : ""}/><span class="track"><span class="knob"></span></span><span>${L("Numéroter")}<small>${L("001 - Titre…")}</small></span></label>
         </div>
       </div>`;
-    renderPlaylistItems();
+    renderCounts(); renderPlaylistItems();
+    $("#pl-all").onclick = loadAll;
+    if (only) $("#pl-only").onclick = () => { urlInput.value = only; analyze(); };
     $("#pl-filter").addEventListener("input", (e) => { filter = e.target.value.toLowerCase(); renderPlaylistItems(); });
     const visible = () => info.entries.map((e, i) => i).filter((i) => !filter || info.entries[i].title.toLowerCase().includes(filter));
-    $("#sel-all").onclick = () => { visible().forEach((i) => selected.add(i)); renderPlaylistItems(); };
-    $("#sel-none").onclick = () => { visible().forEach((i) => selected.delete(i)); renderPlaylistItems(); };
-    $("#sel-invert").onclick = () => { visible().forEach((i) => (selected.has(i) ? selected.delete(i) : selected.add(i))); renderPlaylistItems(); };
+    $("#sel-all").onclick = () => { touched = true; visible().forEach((i) => selected.add(i)); markDone(); };
+    $("#sel-none").onclick = () => { touched = true; visible().forEach((i) => selected.delete(i)); markDone(); };
+    $("#sel-invert").onclick = () => { touched = true; visible().forEach((i) => (selected.has(i) ? selected.delete(i) : selected.add(i))); markDone(); };
     $("#pl-sub").onchange = (e) => { settings.plSubfolder = e.target.checked; save(); };
     $("#pl-num").onchange = (e) => { settings.plNumber = e.target.checked; save(); };
   }
 }
 
+/** À part : la liste s'allonge sans refaire tout l'aperçu, donc sans perdre le filtre en cours de frappe. */
+function renderCounts() {
+  const n = info.entries.length, more = n >= FIRST && !info.words && !info.all, b = $("#pl-all");
+  const total = info.words || more ? 0 : info.entries.reduce((a, e) => a + (e.duration || 0), 0);
+  $("#pl-badge").innerHTML = `${n}<br><small>${n === 1 ? L("vidéo") : L("vidéos")}</small>`;
+  $("#pl-count").textContent = more ? L("{0} vidéos chargées", n) : n === 1 ? L("1 vidéo") : L("{0} vidéos", n);
+  $("#pl-total").textContent = total ? L("{0} au total", fmtDur(total)) : "";
+  b.classList.toggle("hidden", !more); b.disabled = !!info.loading;
+  b.textContent = info.loading ? L("Chargement…") : L("Tout charger");
+}
+
 function renderPlaylistItems() {
   const list = $("#pl-list");
   if (!list) return;
-  const html = [];
+  const html = [], got = esc(L("Déjà téléchargée"));
   info.entries.forEach((e, i) => {
     if (filter && !e.title.toLowerCase().includes(filter)) return;
-    const on = selected.has(i);
+    const title = esc(titleText(e.title));
     html.push(`
-      <div class="pl-item ${on ? "" : "off"}" data-i="${i}">
-        <input type="checkbox" class="check" ${on ? "checked" : ""} tabindex="-1"/>
+      <div class="pl-item" data-i="${i}">
+        <input type="checkbox" class="check" tabindex="${html.length ? -1 : 0}" aria-labelledby="pl-${i}"/>
         <span class="idx">${i + 1}</span>
         <span class="mini" style="background-image:url('${thumb(e.thumbnail)}')"></span>
-        <span class="t" title="${esc(titleText(e.title))}">${esc(titleText(e.title))}</span>
+        <span class="t" id="pl-${i}" title="${title}"><span>${title}</span><small>${info.words ? esc(e.uploader) : ""} <b class="got">✓ ${got}</b></small></span>
         <span class="d">${fmtDur(e.duration)}</span>
       </div>`);
   });
   list.innerHTML = html.join("") || `<p class="muted" style="padding:14px;text-align:center">${L("Aucun résultat")}</p>`;
+  markDone();
+}
+/** Lignes cochées d'office : ni un résultat de recherche, ni une vidéo retirée de YouTube ou déjà téléchargée. */
+const byDefault = () => new Set(info.entries.flatMap((e, i) => (info.words || GONE.test(e.title) || already(e) ? [] : [i])));
+/** Coches et « déjà téléchargée » de l'aperçu. Sur place : refaire la liste ferait perdre la ligne en cours au clavier. */
+function markDone() {
+  if (info?.kind === "video") $("#got").classList.toggle("hidden", !already(info));
+  if (info?.kind !== "playlist") return;
+  if (!touched) selected = byDefault();
+  $$(".pl-item").forEach((item) => {
+    const i = +item.dataset.i, on = selected.has(i);
+    item.classList.toggle("done", already(info.entries[i]));
+    item.classList.toggle("off", !on);
+    $(".check", item).checked = on;
+  });
   showSelected();
 }
 function showSelected() {
@@ -606,6 +694,7 @@ preview.addEventListener("click", (e) => {
   if (!item) return;
   const i = +item.dataset.i;
   const on = !selected.has(i);
+  touched = true;
   on ? selected.add(i) : selected.delete(i);
   // Cette ligne seulement : refaire la liste la ferait défiler.
   item.classList.toggle("off", !on);
@@ -613,12 +702,21 @@ preview.addEventListener("click", (e) => {
   showSelected();
 });
 
+// Clavier : Tab entre dans la liste, les flèches changent de ligne, Espace coche.
+preview.addEventListener("keydown", (e) => {
+  const step = { ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling" }[e.key];
+  const box = step && e.target.closest(".pl-item .check"), to = box && box.closest(".pl-item")[step];
+  if (!box) return;
+  e.preventDefault();
+  if (to) { box.tabIndex = -1; $(".check", to).tabIndex = 0; $(".check", to).focus(); }
+});
+
 // ---------------------------------------------------------------------------
 // Réglages : liaison avec l'interface
 // ---------------------------------------------------------------------------
 function bindChips(id, key, after) {
   const box = $(id);
-  const paint = () => $$("button", box).forEach((b) => b.classList.toggle("active", b.dataset.v === String(settings[key])));
+  const paint = () => $$("button", box).forEach((b) => { const on = b.dataset.v === String(settings[key]); b.classList.toggle("active", on); b.setAttribute("aria-pressed", on); });
   box.addEventListener("click", (e) => {
     const b = e.target.closest("button");
     if (!b || b.disabled) return;
@@ -638,10 +736,10 @@ function bindInput(id, key, num) {
 function setMode(m) {
   settings.mode = m; save();
   $("#mode-seg").classList.toggle("audio", m === "audio");
-  $$("#mode-seg button").forEach((b) => b.classList.toggle("active", b.dataset.mode === m));
+  $$("#mode-seg button").forEach((b) => { b.classList.toggle("active", b.dataset.mode === m); b.setAttribute("aria-pressed", b.dataset.mode === m); });
   $("#video-opts").classList.toggle("hidden", m !== "video");
   $("#audio-opts").classList.toggle("hidden", m !== "audio");
-  updateAvailability(); updateDownloadBtn();
+  updateAvailability(); updateDownloadBtn(); markDone();
 }
 $$("#mode-seg button").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
 
@@ -695,7 +793,7 @@ function updateDownloadBtn() {
     lbl.textContent = a || b ? L("Télécharger l'extrait {0} → {1}", a || "0:00", b || L("fin")) : audio ? L("Télécharger l'audio") : L("Télécharger la vidéo");
     return;
   }
-  const n = selected.size;
+  const n = new Set([...selected].map((i) => entryKey(info.entries[i]))).size; // même vidéo deux fois : une seule
   btn.disabled = n === 0;
   lbl.textContent = !n ? L("Sélectionnez au moins une vidéo")
     : n === 1 ? (audio ? L("Télécharger 1 piste") : L("Télécharger 1 vidéo"))
@@ -703,13 +801,14 @@ function updateDownloadBtn() {
 }
 
 function describe(o) {
+  const clip = o.sectionStart || o.sectionEnd ? ` · ${o.sectionStart || "0:00"} → ${o.sectionEnd || L("fin")}` : "";
   if (o.mode === "audio") {
     const f = o.audioFormat === "best" ? L("Audio original") : o.audioFormat.toUpperCase();
     const q = ["flac", "wav"].includes(o.audioFormat) ? "" : o.audioQuality === "0" ? ` · ${L("meilleure qualité")}` : ` · ${o.audioQuality} kb/s`;
-    return f + q;
+    return f + q + clip;
   }
   const q = o.quality === "best" ? L("Meilleure qualité") : o.quality === "2160" ? "4K" : o.quality + "p";
-  return `${o.container.toUpperCase()} · ${q}`;
+  return `${o.container.toUpperCase()} · ${q}${clip}`;
 }
 
 function baseRequest() {
@@ -754,34 +853,114 @@ $("#btn-download").addEventListener("click", () => {
   if (problem) { toast(problem, "err"); return; }
   const base = baseRequest();
   if (base.rateLimit === null) { toast(L("Limite de vitesse illisible : écrivez par exemple 5M ou 500K."), "err"); return; }
-  let add = [];
+  const add = [];
   if (info.kind === "video") {
     add.push({ title: info.title, duration: info.duration, thumb: info.thumbnail, req: { ...base, url: info.url, sectionStart: start, sectionEnd: end } });
   } else {
     const seen = new Set();
     [...selected].sort((a, b) => a - b).forEach((i) => {
       const e = info.entries[i];
-      const key = `${e.item || ""} ${e.url}`;
+      const key = entryKey(e);
       if (seen.has(key)) return; // même vidéo deux fois dans la playlist
       seen.add(key);
       add.push({
         title: e.title, duration: e.duration, thumb: e.thumbnail,
-        req: { ...base, url: e.url, item: e.item || null, subfolder: settings.plSubfolder ? info.title : null, index: settings.plNumber ? i + 1 : null },
+        req: { ...base, url: e.url, item: e.item || null, subfolder: settings.plSubfolder && !info.words ? info.title : null, index: settings.plNumber && !info.words ? i + 1 : null },
       });
     });
   }
-  // Double-clic : ne pas télécharger deux fois la même chose.
+  enqueue(add);
+});
+
+/** Ajoute à la file, sauf ce qui y attend déjà : double-clic, ou reprise d'un lien remis depuis. */
+function enqueue(list) {
   const same = (q) => JSON.stringify({ ...q, id: 0, cookiesBrowser: 0 });
   const waiting = new Set([...jobs.values()].filter((j) => j.status === "queued" || ACTIVE.includes(j.status)).map((j) => same(j.req)));
-  add = add.filter((a) => !waiting.has(same(a.req)));
+  const add = list.filter((a) => { const key = same(a.req); return !waiting.has(key) && waiting.add(key); });
   if (!add.length) { toast(L("Déjà dans la file d'attente.")); return; }
   add.forEach((a) => {
     const id = uid();
-    jobs.set(id, { id, title: a.title, duration: a.duration, thumb: a.thumb, mode: settings.mode, status: "queued", percent: 0, req: { ...a.req, id } });
+    jobs.set(id, { id, title: a.title, duration: a.duration, thumb: a.thumb, mode: a.req.mode, status: "queued", percent: 0, req: { ...a.req, id } });
   });
   toast(add.length > 1 ? L("{0} téléchargements ajoutés à la file", add.length) : L("Ajouté à la file d'attente"), "ok");
   renderQueue(); pump();
-});
+}
+
+// ---------------------------------------------------------------------------
+// Téléchargements gardés d'un lancement à l'autre
+// ---------------------------------------------------------------------------
+// Une entrée pour chacun, écrite à l'ajout puis effacée quand il est terminé, annulé ou
+// retiré : rien n'est réécrit pendant qu'il avance. Fermer l'app l'annule aussi, mais
+// sans `cancelled` : il reste.
+const SAVED = "ytdl-job-";
+let order = Date.now(); // place dans la file, d'un lancement à l'autre
+function saveJob(j) {
+  const keep = j.status !== "done" && !j.cancelled;
+  // Le stockage est limité (5 millions de caractères) : laisser de la place aux réglages.
+  if (keep === !!j.saved || (keep && localStorage.length > 5000)) return;
+  j.saved = keep;
+  if (keep) store(SAVED + j.id, { order: order++, title: j.title, duration: j.duration, thumb: j.thumb, req: j.req });
+  else localStorage.removeItem(SAVED + j.id);
+}
+function removeJob(j) {
+  jobs.delete(j.id);
+  if (j.failed) invoke("forget_download", { id: j.id }).catch(() => {}); // efface le début gardé pour « Réessayer »
+  localStorage.removeItem(SAVED + j.id);
+  document.getElementById(`job-${j.id}`)?.remove();
+}
+
+// Vidéos déjà téléchargées : « numéro ou adresse + mode », la plus récente à la fin.
+const DONE = "ytdl-done", doneList = safeParse(localStorage.getItem(DONE));
+const downloaded = new Set(Array.isArray(doneList) ? doneList.filter((k) => typeof k === "string") : []);
+const doneKey = (v, mode) => `${videoId(v.url) || `${v.url} ${v.item || ""}`.trim()} ${mode}`;
+const already = (v) => downloaded.has(doneKey(v, settings.mode));
+function remember(j) {
+  // Un extrait n'est pas toute la vidéo, et une playlist prise d'un bloc (plus de 2 flux) peut s'allonger.
+  if (j.req.sectionStart || j.req.sectionEnd || j.stream > 2 || /[?&]list=/.test(j.req.url)) return;
+  const key = doneKey(j.req, j.mode);
+  downloaded.delete(key); downloaded.add(key);
+  for (const k of downloaded) { if (downloaded.size <= 10000) break; downloaded.delete(k); }
+  store(DONE, [...downloaded]);
+  markDone();
+}
+
+/** Demande relue. Une autre version de l'app a pu l'écrire : ce qui manque ou n'a pas le bon type vient des réglages du moment. */
+function savedRequest(q) {
+  const req = { ...baseRequest(), url: "" };
+  const types = { subfolder: "string", index: "number", item: "number", rateLimit: "string" }; // peuvent être vides
+  for (const k in req) {
+    const type = types[k] || typeof req[k];
+    if (typeof q[k] === type && (type !== "number" || (Number.isInteger(q[k]) && q[k] >= 0))) req[k] = q[k];
+  }
+  req.rateLimit ??= "";
+  return req;
+}
+/** Ce que la dernière fois a laissé, dans l'ordre. Une entrée illisible est effacée. */
+function readSaved() {
+  const list = [], as = (type, v, other) => (typeof v === type ? v : other);
+  for (const key of Object.keys(localStorage).filter((k) => k.startsWith(SAVED))) {
+    const s = safeParse(localStorage.getItem(key)), req = savedRequest(s.req || {});
+    if (req.url) list.push({ key, order: as("number", s.order, 0), title: as("string", s.title, ""), duration: as("number", s.duration, null), thumb: as("string", s.thumb, null), req });
+    else localStorage.removeItem(key);
+  }
+  return list.sort((a, b) => a.order - b.order);
+}
+
+// Proposés en haut de la file, jamais relancés sans un clic.
+let leftovers = readSaved();
+function renderLeftovers() {
+  const n = leftovers.length;
+  $("#resume").classList.toggle("hidden", !n);
+  $("#resume-text").textContent = n === 1 ? L("1 téléchargement n'était pas terminé.") : L("{0} téléchargements n'étaient pas terminés.", n);
+}
+function takeLeftovers() {
+  const list = leftovers;
+  list.forEach((s) => localStorage.removeItem(s.key));
+  leftovers = []; renderLeftovers();
+  return list;
+}
+$("#resume-go").addEventListener("click", () => enqueue(takeLeftovers()));
+$("#resume-forget").addEventListener("click", takeLeftovers);
 
 // ---------------------------------------------------------------------------
 // File d'attente
@@ -797,7 +976,7 @@ function pump() {
     j.status = "starting"; running++;
     startJob(j).catch((err) => {
       if (tryNextSession(j, String(err))) return;
-      j.status = j.cancelled ? "cancelled" : "error"; j.message = failure(j, String(err)); renderJob(j); updateStats(); pump(); notifyEnd();
+      j.status = j.cancelled ? "cancelled" : "error"; j.message = failure(j, String(err)); renderJob(j); pump(); notifyEnd(); updateStats();
     });
     renderJob(j);
   }
@@ -833,7 +1012,9 @@ listen("dl-progress", (ev) => {
   const p = ev.payload;
   const j = jobs.get(p.id);
   if (!j) return;
-  if (p.status === "error" && tryNextSession(j, p.message)) return;
+  if (p.status === "error") { j.failed = true; if (tryNextSession(j, p.message)) return; }
+  if (p.status === "done" && j.chain) lastGood = j.chain[j.attempt || 0];
+  if (j.status === "starting" && p.status === "downloading") timer.start(j, (p.percent || 0) / 100); // repris là où il avait échoué
   const wasActive = ACTIVE.includes(j.status);
   Object.assign(j, {
     status: p.status, speed: p.speed, eta: p.eta, downloaded: p.downloaded, total: p.total,
@@ -843,6 +1024,7 @@ listen("dl-progress", (ev) => {
   if (p.percent != null || p.status === "downloading") j.percent = p.percent;
   renderJob(j);
   if (wasActive && !ACTIVE.includes(j.status)) {
+    if (j.status === "done") remember(j);
     pump();
     notifyEnd();
   }
@@ -857,6 +1039,10 @@ function notifyEnd() {
   if (!ended.length) return;
   ended.forEach((x) => { x.told = true; });
   const bad = ended.filter((x) => x.status === "error").length, title = titleText(ended[0].title) || ended[0].req.url;
+  if (!document.hasFocus()) {
+    unseen = bad > 0;
+    appWindow?.requestUserAttention(T.window.UserAttentionType.Informational).catch(() => {});
+  }
   if (bad) toast(ended.length > 1 ? L("Téléchargements réussis : {0} · en erreur : {1}", ended.length - bad, bad) : L("Échec : {0}", title), "err");
   else toast(ended.length > 1 ? L("Tous les téléchargements sont terminés ✓") : L("Terminé : {0}", title), "ok");
 }
@@ -866,6 +1052,7 @@ function statusText(j) {
     case "queued": return L("En attente");
     case "starting": return L("Préparation…");
     case "downloading": {
+      if (j.stage) return Lmsg(j.stage); // le site ne répond plus
       const part = j.mode === "video" && j.stream === 2 ? " (audio)" : "";
       return j.percent != null ? `${decimal(j.percent, 1)}${lang === "en" ? "" : " "}%${part}` : L("Téléchargement…");
     }
@@ -947,16 +1134,19 @@ function renderQueue() {
 // Temps restant de toute la file : un compte à rebours, recalé en douceur chaque
 // seconde sur la vitesse réelle, et d'un coup quand la file change (ajout, annulation).
 const timer = queueTimer();
-let timeLeft = null, timerJobs = 0;
+let timeLeft = null, timerJobs = 0, timerAt = 0;
 function updateTimer() {
   const all = [...jobs.values()], left = timer.sample(all, performance.now() / 1000);
   const waiting = all.filter((j) => j.status === "queued" || ACTIVE.includes(j.status)).length;
   // Un seul téléchargement qui se termine ne fait pas sauter l'affichage.
   const changed = waiting > timerJobs || waiting < timerJobs - (+settings.parallel || 1);
   timerJobs = waiting;
-  const next = Math.max(0, timeLeft - 1);
+  // Fenêtre réduite : un appel par minute, et non par seconde.
+  const now = performance.now() / 1000, passed = now - timerAt;
+  timerAt = now;
+  const next = Math.max(0, timeLeft - passed);
   if (left == null || timeLeft == null || changed || Math.abs(left - next) > left / 3) timeLeft = left;
-  else timeLeft = next + (left - next) / 10;
+  else timeLeft = next + (left - next) * (1 - 0.9 ** passed);
   $("#overall-time").textContent = timeLeft == null ? "" : ` · ${L("{0} restantes", fmtDur(Math.max(1, timeLeft)))}`;
 }
 setInterval(updateTimer, 1000);
@@ -965,6 +1155,8 @@ function updateStats() {
   const all = [...jobs.values()];
   const c = (s) => all.filter((j) => (Array.isArray(s) ? s.includes(j.status) : j.status === s)).length;
   const active = c(ACTIVE), queued = c("queued"), done = c("done"), err = c("error");
+  all.forEach(saveJob);
+  $("#btn-retry-all").classList.toggle("hidden", !err);
   const parts = [];
   if (active) parts.push(L("{0} en cours", active));
   if (queued) parts.push(L("{0} en attente", queued));
@@ -974,16 +1166,29 @@ function updateStats() {
 
   // Progression globale quand plusieurs téléchargements
   const batch = all.filter((j) => j.status !== "cancelled");
+  const percent = (list) => list.reduce((a, j) => a + (["done", "error"].includes(j.status) ? 100 : j.status === "processing" || j.stream === 2 ? 99 : Math.min(99, j.percent || 0)), 0) / list.length;
   const show = batch.length > 1 && (active || queued);
   $("#overall").classList.toggle("hidden", !show);
   if (show) {
-    const sum = batch.reduce((a, j) => a + (["done", "error"].includes(j.status) ? 100 : j.status === "processing" ? 99 : j.percent || 0), 0);
-    const pct = sum / batch.length;
+    const pct = percent(batch);
     $("#overall-bar").style.width = `${pct}%`;
-    $("#overall-txt").textContent = `${c(["done", "error"])} / ${batch.length} · ${pct.toFixed(0)} %`;
+    $("#overall-txt").textContent = `${c(["done", "error"])} / ${batch.length} · ${pct.toFixed(0)}${lang === "en" ? "" : " "}%`;
   }
   document.title = active ? `(${active}) YoutubeDL Studio` : "YoutubeDL Studio";
+  // Sans les téléchargements d'avant, déjà annoncés : sinon le dernier ajouté partirait de 90 %.
+  if (active || queued) showTaskbar("normal", Math.round(percent(batch.filter((j) => !j.told))));
+  else unseen ? showTaskbar("error", 100) : showTaskbar("none");
 }
+
+// Barre des tâches de Windows : avancement, puis rouge tant que des échecs n'ont pas été vus.
+const appWindow = T?.window?.getCurrentWindow();
+let taskbar = "none", unseen = false;
+function showTaskbar(status, progress) {
+  if (taskbar === status + (progress ?? "")) return; // appelé 8 fois par seconde et par vidéo
+  taskbar = status + (progress ?? "");
+  appWindow?.setProgressBar({ status, progress }).catch(() => {});
+}
+window.addEventListener("focus", () => { unseen = false; updateStats(); });
 
 $("#queue-list").addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
@@ -1000,20 +1205,26 @@ $("#queue-list").addEventListener("click", (e) => {
       retryJob(j); pump();
       break;
     case "remove":
-      jobs.delete(j.id); document.getElementById(`job-${j.id}`)?.remove(); renderQueue();
+      removeJob(j); jobs.size ? updateStats() : renderQueue();
       break;
     case "play": openPath(j.file, false); break;
     case "reveal": openPath(j.file, true); break;
   }
 });
 
+$("#btn-retry-all").addEventListener("click", () => {
+  for (const j of jobs.values()) if (j.status === "error") retryJob(j);
+  pump();
+});
 $("#btn-clear").addEventListener("click", () => {
-  for (const [id, j] of jobs) if (["done", "cancelled", "error"].includes(j.status)) { jobs.delete(id); document.getElementById(`job-${id}`)?.remove(); }
+  const ended = (...s) => [...jobs.values()].filter((j) => s.includes(j.status));
+  const fine = ended("done", "cancelled");
+  (fine.length ? fine : ended("error")).forEach(removeJob); // les échecs en dernier : on peut encore les réessayer
   renderQueue();
 });
 $("#btn-cancel-all").addEventListener("click", () => {
   for (const j of jobs.values()) {
-    if (j.status === "queued") { j.status = "cancelled"; renderJob(j); }
+    if (j.status === "queued") { j.cancelled = true; j.status = "cancelled"; renderJob(j); }
     else if (ACTIVE.includes(j.status)) { j.cancelled = true; invoke("cancel_download", { id: j.id }); }
   }
   updateStats();
@@ -1041,10 +1252,9 @@ bindInput("#opt-frag", "fragments", true);
 bindInput("#opt-parallel", "parallel", true);
 ["#opt-start", "#opt-end"].forEach((id) => $(id).addEventListener("input", updateDownloadBtn));
 setMode(settings.mode);
-renderDest();
+renderDest(); renderLeftovers();
 refreshAccount().catch(() => {});
-refreshTools().catch((e) => toast(Lmsg(e), "err"));
-lookForUpdates();
+refreshTools().catch((e) => toast(Lmsg(e), "err")).then(lookForUpdates);
 
 // Changer de langue garde l'analyse et la file d'attente.
 function setLang(code) {
@@ -1055,8 +1265,9 @@ function setLang(code) {
   refreshTools();
   setMode(settings.mode);
   if (info) renderPreview(); else if (lastError != null) renderPreviewError(lastError);
+  else if ($("#wait")) $("#wait").textContent = waitText();
   for (const j of jobs.values()) { const el = document.getElementById(`job-${j.id}`); if (el) el.dataset.status = ""; }
-  renderQueue(); updateDownloadBtn();
+  renderQueue(); renderLeftovers(); updateDownloadBtn();
 }
 $("#opt-lang").value = lang;
 $("#opt-lang").addEventListener("change", (e) => {
@@ -1075,7 +1286,7 @@ function mockInvoke(cmd, args) {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   switch (cmd) {
     case "check_tools": return Promise.resolve({ ytdlp: "2026.12.12", ffmpeg: "8.1-full_build", jsRuntime: "node", missing: [], defaultDir: "C:\\Users\\vous\\Downloads" });
-    case "analyze": return wait(700).then(() => (/list=/.test(args.url)
+    case "analyze": return wait(700).then(() => (/list=|^ytsearch/.test(args.url)
       ? { kind: "playlist", title: "Ma playlist de démo", uploader: "Une chaîne", thumbnail: "", url: args.url, heights: [], entries: Array.from({ length: 12 }, (_, i) => ({ url: "x" + i, title: `Morceau numéro ${i + 1}`, duration: 180 + i * 7, thumbnail: "" })) }
       : { kind: "video", title: "Une vidéo de démonstration avec un titre assez long pour tester", uploader: "Une chaîne", duration: 754, thumbnail: "", url: args.url, heights: [1080, 720, 480, 360], formats: [{ vcodec: "none", acodec: "mp4a.40.2", size: 12e6 }, { vcodec: "avc1", acodec: "none", res: 720, fps: 30, size: 7e7 }, { vcodec: "avc1", acodec: "none", res: 1080, fps: 30, size: 15e7 }], entries: [] }));
     case "start_download": {

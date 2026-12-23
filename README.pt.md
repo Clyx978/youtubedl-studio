@@ -53,15 +53,15 @@ Os downloads ficam então ligados a essa conta, que o YouTube pode limitar ou su
 
 ## Funções
 
-- Link de um vídeo, uma playlist ou um canal. Ctrl+V em qualquer lugar cola e analisa o link. Um link do YouTube copiado é detectado quando você volta ao app.
+- Link de um vídeo, uma playlist ou um canal, ou busca no YouTube por palavras (15 resultados). Ctrl+V em qualquer lugar cola e analisa o link. Um link do YouTube copiado é detectado quando você volta ao app.
 - Prévia: miniatura, duração, canal, melhor qualidade disponível e tamanho total estimado conforme suas escolhas (vídeo ou playlist).
-- Playlist: lista com caixas de seleção, filtro, Tudo / Nada / Inverter, pasta própria e numeração (`001 - Título`).
+- Playlist: lista com caixas de seleção, filtro, Tudo / Nada / Inverter, pasta própria e numeração (`001 - Título`). Os vídeos já baixados são sinalizados e ficam desmarcados. “Só este vídeo” para um link que contém os dois.
 - **Vídeo**: de 360p a 4K, MP4 / MKV / WEBM, modo “Compatibilidade máxima” (H.264/AAC).
 - **Áudio**: MP3, M4A, OPUS, FLAC, WAV ou original, de 128 a 320 kb/s.
 - Opções avançadas: miniatura e metadados incluídos, capítulos, legendas, corte de patrocínios (SponsorBlock, exceto em trechos), data original, modelo de nome de arquivo, sessão do YouTube (vídeos privados ou com restrição de idade), limite de velocidade, fragmentos em paralelo, número de downloads simultâneos, trecho preciso (início → fim).
 - Um arquivo existente nunca é sobrescrito: o novo se chama `Título (2)`.
 - Página com vários vídeos: só os que você marca são baixados.
-- Fila: progresso, velocidade e tempo restante de cada vídeo; contagem regressiva da fila inteira, que acompanha o que você adiciona ou cancela; cancelar, tentar de novo, abrir o arquivo ou a pasta.
+- Fila: progresso, velocidade e tempo restante de cada vídeo; contagem regressiva da fila inteira, que acompanha o que você adiciona ou cancela; cancelar, tentar de novo (um a um ou todas as falhas), abrir o arquivo ou a pasta. Progresso na barra de tarefas. O que não tinha terminado é oferecido na próxima abertura.
 - O PC não entra em suspensão sozinho enquanto houver um download em andamento (a tela pode se apagar).
 - As configurações são lembradas.
 

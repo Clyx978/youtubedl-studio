@@ -1,5 +1,34 @@
 # Historique des versions
 
+## 1.8.0 — 23 décembre 2026
+
+Relecture complète, nouvelles fonctions et app plus légère.
+
+Nouveau :
+
+- Recherche YouTube par mots, directement dans le champ du lien.
+- « Seulement cette vidéo » pour un lien qui contient aussi une playlist. Un lien copié pendant la lecture automatique (« Mix ») ne coche plus des centaines de vidéos.
+- Ce qui n'était pas terminé est proposé au lancement suivant : « Reprendre » ou « Oublier ».
+- « Réessayer les échecs » relance tous les échecs d'un coup.
+- Les vidéos déjà téléchargées sont marquées et décochées dans les playlists.
+- Avancement dans la barre des tâches, qui clignote quand la file est finie.
+
+Corrections :
+
+- Un lien expiré ou refusé en route ne fait plus tout perdre : l'app en demande un nouveau et reprend au même endroit. « Réessayer » reprend aussi ce qui était déjà téléchargé.
+- L'app prévient quand les sous-titres demandés manquent, et quand le site ne répond plus.
+- Premier lancement sans internet : « Réessayer » reste visible dans une petite fenêtre.
+- La progression de la file ne recule plus, et le temps restant reste juste après avoir réduit la fenêtre.
+- Les vidéos privées ou supprimées d'une playlist ne sont plus cochées.
+- Une session YouTube qui ne marche pas n'est plus réessayée pour chaque vidéo.
+- Messages clairs et traduits pour les erreurs courantes, contrastes, clavier et lecteurs d'écran améliorés.
+
+Plus rapide :
+
+- L'interface occupe beaucoup moins le processeur et la carte graphique pendant un téléchargement.
+- Grandes chaînes : les 500 premières vidéos s'affichent vite, puis « Tout charger ».
+- Premier lancement plus court : les composants s'installent en même temps.
+
 ## 1.7.4 — 22 décembre 2026
 
 - Le PC ne se met plus en veille tout seul pendant les téléchargements. L'écran peut s'éteindre, et la veille normale revient dès que la file est finie.
