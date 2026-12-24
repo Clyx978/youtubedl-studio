@@ -1,5 +1,20 @@
 # Historique des versions
 
+## 1.8.1 — 24 décembre 2026
+
+Corrections après une chasse aux bugs, chacun reproduit puis vérifié.
+
+- Un double-clic sur « Réessayer les échecs », « Nettoyer » ou la corbeille n'annule et n'efface plus d'autres téléchargements.
+- Avec « Couper les sponsors », « Réessayer » reprend aussi au même endroit, et la progression ne saute plus à 100 % au départ.
+- Une vidéo qui vient d'être téléchargée est décochée, aussi dans une recherche : elle n'est plus prise deux fois.
+- Annuler une playlist prise d'un bloc, ou fermer l'app, garde les vidéos déjà finies. « Réessayer » ne prend que les autres.
+- Clé USB retirée ou yt-dlp bloqué : ce qui était déjà téléchargé n'est plus perdu si vous réessayez trop tôt.
+- Un emoji abîmé dans un titre ne rend plus toute la playlist illisible.
+- Vidéo remplacée par le site entre deux essais : l'app recommence, au lieu de mélanger les deux versions.
+- Un titre ou un dossier comme « Members Only » ne donne plus un faux message d'erreur.
+- « Reprendre » ne propose plus ce que vous avez téléchargé entre-temps.
+- Aussi : coupure entre l'image et le son signalée, FFmpeg abîmé détecté, titres remplis d'emojis acceptés, lien déjà utilisé plus proposé.
+
 ## 1.8.0 — 23 décembre 2026
 
 Relecture complète, nouvelles fonctions et app plus légère.

@@ -243,19 +243,19 @@ struct ToolStatus {
 
 fn tool_status() -> ToolStatus {
     // Trop ancien : compté comme absent, l'app installe alors le sien.
-    let (ytdlp, ffmpeg, js_runtime) = std::thread::scope(|s| {
+    let (ytdlp, ffmpeg, ffprobe, js_runtime) = std::thread::scope(|s| {
         let y = s.spawn(|| find_tool("yt-dlp").and_then(|p| version_of(&p, &["--version"], 0)).filter(|v| at_least(v, MIN_YTDLP)));
         let f = s.spawn(|| find_tool("ffmpeg").and_then(|p| version_of(&p, &["-hide_banner", "-version"], 2)));
+        // yt-dlp ne cherche ffprobe qu'à côté de ffmpeg. Lancé aussi : abîmé, il ferait échouer tous les extraits.
+        let p = s.spawn(|| find_tool("ffmpeg").and_then(|p| version_of(&p.parent()?.join("ffprobe.exe"), &["-hide_banner", "-version"], 2)));
         let j = js_runtime().map(|(k, _)| k.to_string());
-        (y.join().unwrap_or(None), f.join().unwrap_or(None), j)
+        (y.join().unwrap_or(None), f.join().unwrap_or(None), p.join().unwrap_or(None), j)
     });
     let mut missing = Vec::new();
     if ytdlp.is_none() {
         missing.push("ytdlp".into());
     }
-    // yt-dlp ne cherche ffprobe qu'à côté de ffmpeg.
-    let ffprobe = find_tool("ffmpeg").and_then(|p| Some(p.parent()?.join("ffprobe.exe"))).is_some_and(|p| p.is_file());
-    if ffmpeg.is_none() || !ffprobe {
+    if ffmpeg.is_none() || ffprobe.is_none() {
         missing.push("ffmpeg".into());
     }
     if js_runtime.is_none() {
@@ -816,6 +816,31 @@ fn collect_entries(v: &Value, out: &mut Vec<Entry>) {
     }
 }
 
+/// Réponse de yt-dlp. Un site coupe parfois un titre au milieu d'un emoji : la moitié qui reste
+/// (« \ud83d » seul) rendrait toute la liste illisible. Elle est retirée.
+fn read_json(text: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(text).or_else(|_| serde_json::from_slice(&without_halves(text)))
+}
+
+fn without_halves(text: &[u8]) -> Vec<u8> {
+    let half = |i: usize| {
+        let code = text.get(i..i + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(code).ok()?, 16).ok().filter(|c| (0xD800..0xE000).contains(c))
+    };
+    let (mut out, mut i) = (Vec::with_capacity(text.len()), 0);
+    while i < text.len() {
+        let (keep, next) = match (half(i), half(i + 6)) {
+            (Some(a), Some(b)) if a < 0xDC00 && b >= 0xDC00 => (12, 12), // un emoji entier
+            (Some(_), _) => (0, 6),
+            _ if text[i] == b'\\' => (2, 2), // « \\ud83d » : une vraie barre, suivie de lettres
+            _ => (1, 1),
+        };
+        out.extend_from_slice(&text[i..text.len().min(i + keep)]);
+        i += next;
+    }
+    out
+}
+
 const LIVE: &str = "Ce direct est en cours : il pourra être téléchargé une fois terminé.";
 
 /// Début du message affiché quand yt-dlp.exe lui-même a planté.
@@ -855,7 +880,7 @@ async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>, f
             let err: Vec<String> = String::from_utf8_lossy(&out.stderr).lines().map(str::to_string).collect();
             return Err(reason(&err).unwrap_or_else(|| "Erreur inconnue".into()));
         }
-        let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Réponse illisible : {e}"))?;
+        let v = read_json(&out.stdout).map_err(|e| format!("Réponse illisible : {e}"))?;
         if v.get("is_live").and_then(Value::as_bool) == Some(true) {
             return Err(LIVE.into());
         }
@@ -942,6 +967,9 @@ struct JobRequest {
     section_start: String,
     section_end: String,
     keep_mtime: bool,
+    /// Playlist prise d'un bloc et arrêtée en route : ses vidéos déjà rangées, « site numéro|fichier » par ligne.
+    #[serde(default)]
+    placed: String,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -959,6 +987,7 @@ struct Progress {
     file: Option<String>,
     resolution: Option<String>, // réellement obtenue, ex. « 1080p60 »
     message: Option<String>,
+    placed: Option<String>, // à redonner dans la demande si elle est refaite
 }
 
 struct Running {
@@ -968,10 +997,14 @@ struct Running {
 }
 
 impl Running {
-    /// `taskkill` seul raterait un processus né pendant qu'il fait sa liste, ce qui
-    /// arrive au démarrage de yt-dlp.exe : il continuerait sans que rien ne l'arrête.
     fn stop(&mut self) {
         self.cancelled = true;
+        self.halt();
+    }
+
+    /// `taskkill` seul raterait un processus né pendant qu'il fait sa liste, ce qui
+    /// arrive au démarrage de yt-dlp.exe : il continuerait sans que rien ne l'arrête.
+    fn halt(&mut self) {
         self.group = None;
         kill(self.pid);
     }
@@ -1043,15 +1076,23 @@ fn video_formats(j: &JobRequest) -> String {
     }
 }
 
-/// Longueur laissée au titre : souvent, Windows limite le chemin entier à 259
-/// caractères. Il reste à loger le dossier de travail (ou de la playlist), les
+/// Longueur laissée au titre : Windows limite un nom à 255 caractères et, souvent, le
+/// chemin entier à 259. Il reste à loger le dossier de travail (ou de la playlist), les
 /// numéros et la fin des fichiers temporaires (« .f616.mp4.part-Frag1234.part »).
 fn title_length(j: &JobRequest, extra: usize) -> usize {
     let count = |x: &str| x.encode_utf16().count();
     let playlist = j.subfolder.as_deref().map_or(0, |x| count(&sanitize(x)) + 1);
     let work = 12 + 28; // « .ydl-1234567 » et « /00001-format/ », format coupé à 20
     let used = count(j.dest.trim_end_matches('\\')) + 1 + (work + 28).max(playlist + 10) + 6 + extra;
-    259usize.saturating_sub(used).clamp(20, 120)
+    259usize.saturating_sub(used).clamp(20, 255 - 28 - 6 - extra)
+}
+
+/// Dans le dossier de travail : les vidéos que yt-dlp doit sauter, « site numéro » par ligne.
+const ARCHIVE: &str = "placed";
+
+/// Le fichier d'une ligne de `placed`. (Un chemin ne contient jamais de « | ».)
+fn placed_file(line: &str) -> PathBuf {
+    line.rsplit_once('|').map(|(_, f)| f.into()).unwrap_or_default()
 }
 
 fn build_args(j: &JobRequest) -> Vec<String> {
@@ -1071,16 +1112,21 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     push(&["--match-filters", "!is_live", "--print", "pre_process:LIVE|%(is_live)s"]);
     push(&[
         "--progress-template",
-        "download:PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s",
+        "download:PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s|%(progress.filename)s",
         "--progress-template",
         "postprocess:PP|%(progress.status)s|%(progress.postprocessor)s",
         "--print",
-        "after_move:FILE|%(filepath)s",
-        "--print",
         "after_move:LIST|%(n_entries|0)s|%(playlist_webpage_url,playlist_id|)s",
+        "--print",
+        "after_move:FILE|%(extractor_key)s %(id)s|%(filepath)s",
         "--print",
         "after_move:RES|%(width)s|%(height)s|%(fps)s",
     ]);
+    // Un demi-emoji ferait échouer la fusion, qui ne retrouverait pas le fichier (voir `read_json`).
+    push(&["--replace-in-metadata", "title,uploader", r"[\ud800-\udfff]", ""]);
+    if !j.placed.is_empty() {
+        push(&["--download-archive", ARCHIVE]);
+    }
 
     // Nom de fichier. Windows le limite à 255 caractères, et certains sites donnent
     // toute la légende comme titre (YouTube s'arrête à 100).
@@ -1091,7 +1137,10 @@ fn build_args(j: &JobRequest) -> Vec<String> {
         "date_title" => ("%(upload_date>%Y-%m-%d|)s%(upload_date& - |)s", "", 13),
         _ => ("", "", 0),
     };
-    let name = format!("{before}%(title).{}s{after}", title_length(j, extra));
+    // Windows compte un emoji pour deux caractères, yt-dlp pour un seul : couper le titre comme Windows.
+    let (room, emoji) = (title_length(j, extra), r"\U00010000-\U0010ffff");
+    push(&["--parse-metadata", &format!("title:(?P<short>(?:[{emoji}]|[^{emoji}]{{1,2}}){{0,{}}}[^{emoji}]{{0,{}}})", room / 2, room % 2)]);
+    let name = format!("{before}%(short,title).{}s{after}", room.min(120));
     // Un dossier par vidéo : deux du même titre s'écraseraient. Et par format : une
     // reprise ne doit jamais continuer le fichier d'un autre format.
     let mut out = String::from("%(autonumber)s-%(format_id).20s/");
@@ -1178,6 +1227,7 @@ fn build_args(j: &JobRequest) -> Vec<String> {
 struct WorkDir {
     path: PathBuf,
     record: PathBuf,
+    sizes: HashMap<String, f64>, // taille exacte de chaque fichier sur le site
 }
 
 const WORK_PREFIX: &str = ".ydl-";
@@ -1203,7 +1253,7 @@ impl WorkDir {
                 Err(e) => return Err(failed(e)),
             }
         };
-        let w = WorkDir { path: dest.join(&name), record: records_dir().join(&name) };
+        let w = WorkDir { path: dest.join(&name), record: records_dir().join(&name), sizes: HashMap::new() };
         // Noté ailleurs pour le nettoyer au prochain lancement après un arrêt brutal.
         let _ = std::fs::create_dir_all(records_dir());
         let _ = std::fs::write(&w.record, w.path.to_string_lossy().as_bytes());
@@ -1214,6 +1264,18 @@ impl WorkDir {
             let _ = std::fs::remove_file(probe);
         }
         Ok(w)
+    }
+
+    /// Vrai si le site a changé ce fichier depuis l'essai précédent : le continuer collerait
+    /// deux versions. YouTube ajoute ou retire parfois quelques octets, sans importance.
+    fn changed(&mut self, file: &str, size: f64) -> bool {
+        self.sizes.insert(file.into(), size).is_some_and(|before| (before - size).abs() > 100.0)
+    }
+
+    /// Efface ce qui était commencé. Faux s'il en reste.
+    fn restart(&mut self) -> bool {
+        self.sizes.clear();
+        std::fs::read_dir(&self.path).into_iter().flatten().flatten().map(|f| f.path()).filter(|d| d.is_dir()).all(|d| remove_dir(&d))
     }
 
     /// Laisse le dossier en place, maintenant et au prochain lancement.
@@ -1320,6 +1382,9 @@ fn num(x: &str) -> Option<f64> {
     x.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Étapes de yt-dlp qui passent avant le téléchargement : ce n'est pas encore le traitement final.
+const BEFORE: [&str; 3] = ["MetadataParser", "SponsorBlock", "ThumbnailsConvertor"];
+
 fn pp_label(pp: &str) -> String {
     match pp {
         "Merger" => "Fusion audio + vidéo",
@@ -1327,7 +1392,7 @@ fn pp_label(pp: &str) -> String {
         "EmbedThumbnail" => "Ajout de la miniature",
         "FFmpegMetadata" | "Metadata" => "Ajout des métadonnées",
         "EmbedSubtitle" => "Ajout des sous-titres",
-        "SponsorBlock" | "ModifyChapters" => "Suppression des sponsors",
+        "ModifyChapters" => "Suppression des sponsors",
         "MoveFiles" => "Finalisation",
         _ => "Traitement",
     }
@@ -1364,14 +1429,24 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
     }
     let mut target = PathBuf::from(&job.dest);
     let sub = job.subfolder.as_deref().filter(|x| !x.trim().is_empty());
-    let left = partial.lock().unwrap().remove(&job.id).filter(|w| w.path.is_dir() && w.path.parent() == Some(&target));
+    // Clé USB absente : ce qui était gardé attend son retour.
+    let left = target.is_dir().then(|| partial.lock().unwrap().remove(&job.id)).flatten();
+    let left = left.filter(|w| w.path.is_dir() && w.path.parent() == Some(&target));
     let resumed = left.is_some();
-    let work = match left {
+    let mut work = match left {
         Some(w) => w,
         None => WorkDir::new(&target, &job.id, sub.is_none())?,
     };
     if let Some(sub) = sub {
         target.push(sanitize(sub));
+    }
+
+    // Les vidéos d'une playlist déjà rangées, et toujours là, ne sont pas refaites.
+    let mut placed: Vec<String> = job.placed.lines().filter(|l| placed_file(l).is_file()).map(String::from).collect();
+    let kept = placed.len();
+    job.placed = placed.iter().filter_map(|l| Some(format!("{}\n", l.rsplit_once('|')?.0))).collect();
+    if kept > 0 {
+        let _ = std::fs::write(work.path.join(ARCHIVE), &job.placed);
     }
 
     let id = job.id.clone();
@@ -1407,7 +1482,16 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         std::thread::spawn(move || lines(stderr).for_each(|l| drop(tx2.send(l))));
         Ok((temp, child, rx))
     };
-    let first = launch(&args)?;
+    let first = match launch(&args) {
+        Ok(first) => first,
+        Err(e) => {
+            // yt-dlp bloqué ou en plein remplacement : ce qui était gardé servira au prochain essai.
+            if resumed && map.lock().unwrap().get(&id).is_some_and(|r| !r.cancelled) {
+                partial.lock().unwrap().insert(id, work);
+            }
+            return Err(e);
+        }
+    };
 
     std::thread::spawn(move || {
         let _awake = Awake::new();
@@ -1419,18 +1503,30 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
 
         let mut errors: Vec<String> = Vec::new();
         let mut files: Vec<String> = Vec::new(); // une page peut contenir plusieurs vidéos
+        let mut done: HashMap<String, PathBuf> = HashMap::new(); // ceux déjà rangés
         let mut lists: HashMap<String, usize> = HashMap::new(); // playlist -> vidéos prévues
         let mut last_format = String::new();
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
         let is_cancelled = || map.lock().unwrap().get(&id).map(|r| r.cancelled).unwrap_or(false);
+        // yt-dlp annonce un fichier même si la fusion ou la conversion a échoué.
+        let folder = work.path.clone();
+        let found = |file: &str| {
+            let file = folder.join(file);
+            recover_name(&file);
+            let is = |kinds: &[&str]| file.extension().is_some_and(|e| kinds.iter().any(|k| e.eq_ignore_ascii_case(k)));
+            let converted = audio.as_ref().is_none_or(|a| is(&[a])) && !(original && is(&["mp4", "webm", "mkv", "mov"]));
+            (file.is_file() && converted).then_some(file)
+        };
         let mut running = Some(first);
         let mut retried = false;
         let mut relaunched = 0;
         let mut no_subs = None;
         let mut safe = true; // ce qui est dans le dossier peut être repris
+        let mut success = false;
         while let Some((temp, mut child, rx)) = running.take() {
             let mut received = false; // des données sont arrivées pendant cet essai
             let mut flowing = false; // un flux est en train d'arriver
+            let mut changed = false; // le site a changé le fichier
             loop {
                 let line = match rx.recv_timeout(std::time::Duration::from_secs(10)) {
                     Ok(line) => line,
@@ -1448,17 +1544,27 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                 if let Some(rest) = line.strip_prefix("PROG|") {
                     let f: Vec<&str> = rest.split('|').collect();
                     // Format « NA » : un sous-titre, pas la vidéo ni l'audio.
-                    if f.len() < 7 || f[6] == "NA" {
+                    if f.len() < 8 || f[6] == "NA" {
                         continue;
+                    }
+                    if let (true, Some(size)) = (f[0] == "downloading", num(f[2])) {
+                        changed = work.changed(f[7], size) && files.is_empty() && relaunched < 20;
+                        if changed {
+                            if let Some(r) = map.lock().unwrap().get_mut(&id) {
+                                r.halt();
+                            }
+                            break;
+                        }
                     }
                     if f[6] != last_format {
                         last_format = f[6].to_string();
                         p.stream += 1;
                     }
                     p.status = "downloading".into();
+                    // Après l'image, le son peut se faire attendre autant qu'elle.
+                    flowing = true;
                     // « finished » seul : un fichier déjà complet, rien de nouveau.
-                    flowing = f[0] == "downloading";
-                    received |= flowing;
+                    received |= f[0] == "downloading";
                     p.stage = None;
                     p.downloaded = num(f[1]);
                     p.total = num(f[2]).or_else(|| num(f[3]));
@@ -1474,7 +1580,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                         emit(&p);
                     }
                 } else if let Some(rest) = line.strip_prefix("PP|") {
-                    if let Some(("started", pp)) = rest.split_once('|') {
+                    if let Some(("started", pp)) = rest.split_once('|').filter(|(_, pp)| !BEFORE.contains(pp)) {
                         flowing = false;
                         p.status = "processing".into();
                         p.stage = Some(pp_label(pp));
@@ -1482,11 +1588,24 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                         p.eta = None;
                         emit(&p);
                     }
-                } else if let Some(file) = line.strip_prefix("FILE|") {
+                } else if let Some((video, file)) = line.strip_prefix("FILE|").and_then(|r| r.rsplit_once('|')) {
                     files.push(file.to_string());
                     // Une autre vidéo peut suivre, au même format : la compter aussi.
                     last_format.clear();
                     p.stream = p.stream.max(2);
+                    // Rangée tout de suite : annuler une playlist, ou fermer l'app, ne doit pas effacer ses vidéos
+                    // finies. À la fin seulement : un extrait, qui reste à couper, et un échec, à expliquer.
+                    let ready = found(file).filter(|_| section.is_none());
+                    if let Some(Ok(f)) = ready.map(|f| place(&f, &target, &f.file_stem().unwrap_or_default().to_string_lossy())) {
+                        // Sur un site inconnu de yt-dlp, un même numéro sert parfois à toutes les vidéos de la page.
+                        if let Some((site, number)) = video.split_once(' ').filter(|(site, _)| *site != "Generic") {
+                            placed.push(format!("{} {number}|{}", site.to_lowercase(), f.display()));
+                            if lists.values().sum::<usize>() > 1 {
+                                emit(&Progress { placed: Some(placed.join("\n")), ..p.clone() });
+                            }
+                        }
+                        done.insert(file.into(), f);
+                    }
                 } else if let Some((n, list)) = line.strip_prefix("LIST|").and_then(|r| r.split_once('|')) {
                     lists.insert(list.to_string(), n.parse().unwrap_or(0));
                 } else if let Some(subs) = line.strip_prefix("SUBS|") {
@@ -1514,7 +1633,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
 
             // Le code de retour signale aussi les étapes secondaires ratées : ce qui
             // compte est d'avoir reçu un fichier, annoncé seulement une fois complet.
-            let _ = child.wait();
+            success = child.wait().is_ok_and(|s| s.success());
             // Windows peut redonner ce numéro à un autre programme : « Annuler » l'oublie.
             if let Some(r) = map.lock().unwrap().get_mut(&id) {
                 r.pid = 0;
@@ -1525,8 +1644,8 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
             // demande un nouveau, et yt-dlp reprend ce qui est déjà dans le dossier.
             let seen = |x: &str| errors.iter().any(|l| l.contains(x));
             let expired = seen("HTTP Error 403") && (received || !retried) && relaunched < 20;
-            safe = !files.is_empty() || !parallel || !received || restart_unsure(&work.path);
-            if files.is_empty() && safe && (expired || !retried && seen(CRASH)) && !is_cancelled() {
+            safe = if changed { work.restart() } else { !files.is_empty() || !parallel || !received || restart_unsure(&work.path) };
+            if files.is_empty() && safe && (changed || expired || !retried && seen(CRASH)) && !is_cancelled() {
                 retried = true;
                 relaunched += 1;
                 p.stream = 0;
@@ -1549,8 +1668,12 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         // Reste « terminé », car réessayer reprendrait aussi les vidéos déjà là.
         let planned: usize = lists.values().sum();
         let reason = reason(&errors).unwrap_or_else(|| "Échec du téléchargement".into());
-        let incomplete = (planned > files.len())
-            .then(|| format!("{} vidéos sur {planned} téléchargées. Dernière erreur : {reason}", files.len()));
+        // Une playlist reprise peut n'avoir plus rien à donner : le reste en a été retiré, ou y est deux fois.
+        let nothing_left = kept > 0 && success && errors.is_empty();
+        let got = kept + files.len();
+        let incomplete = (planned > got && !nothing_left)
+            .then(|| format!("{got} vidéos sur {planned} téléchargées. Dernière erreur : {reason}"));
+        let stopped = (planned > 1 && !done.is_empty()).then(|| format!("{} vidéos sur {planned} téléchargées.", kept + done.len()));
         let no_sponsors = errors
             .iter()
             .any(|l| l.starts_with("ERROR") && l.contains("SponsorBlock"))
@@ -1560,20 +1683,13 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         // Ou réessayé trop tôt, avant le retour d'internet : ce qui était gardé le reste.
         let full = errors.iter().any(|l| l.contains("No space left"));
         let cut_short = files.is_empty() && (p.status == "downloading" || resumed && p.status == "starting") && !full && safe && !is_cancelled();
-        let result = if is_cancelled() {
+        let result = if is_cancelled() && (done.is_empty() || planned > 1) {
             Err(String::new())
-        } else if files.is_empty() {
+        } else if files.is_empty() && !nothing_left {
             Err(reason)
         } else {
             let mut finish = |file: &String| {
-                let file = work.path.join(file);
-                recover_name(&file);
-                // yt-dlp annonce un fichier même si la fusion ou la conversion a échoué.
-                let converted = audio.as_ref().is_none_or(|a| file.extension().is_some_and(|e| e.eq_ignore_ascii_case(a)))
-                    && !(original && file.extension().is_some_and(|e| ["mp4", "webm", "mkv", "mov"].iter().any(|v| e.eq_ignore_ascii_case(v))));
-                if !file.is_file() || !converted {
-                    return Err(reason.clone());
-                }
+                let file = found(file).ok_or_else(|| reason.clone())?;
                 let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 let (file, stem) = match section {
                     None => (file, stem),
@@ -1610,9 +1726,9 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                 })
             };
             // Un fichier raté ne doit pas faire perdre les suivants.
-            let (mut last, mut failed) = (None, None);
+            let (mut last, mut failed) = (placed.last().map(|l| placed_file(l)), None);
             for file in &files {
-                match finish(file) {
+                match done.remove(file).map_or_else(|| finish(file), Ok) {
                     Ok(f) => last = Some(f),
                     Err(e) => {
                         failed.get_or_insert(e);
@@ -1646,7 +1762,10 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                 p.total = std::fs::metadata(&f).ok().map(|m| m.len() as f64).or(p.total);
                 p.file = Some(f.to_string_lossy().into_owned());
             }
-            Err(_) if cancelled => p.status = "cancelled".into(),
+            Err(_) if cancelled => {
+                p.status = "cancelled".into();
+                p.message = stopped;
+            }
             Err(e) => {
                 p.status = "error".into();
                 p.message = Some(e);
@@ -2015,7 +2134,7 @@ mod tests {
 
     #[test]
     fn titles_fit_in_the_folder() {
-        assert_eq!(title_length(&job(serde_json::json!({})), 0), 120);
+        assert!(title_length(&job(serde_json::json!({})), 0) >= 120);
         // Un dossier ordinaire ne coupe pas un titre YouTube (100 au plus).
         assert!(title_length(&job(serde_json::json!({})), 63) >= 100);
         let long = |n: usize| job(serde_json::json!({"dest": "C:\\".to_string() + &"d".repeat(n)}));
@@ -2120,6 +2239,40 @@ mod tests {
         recover_name(&dir.join("Vacances .mp4"));
         assert!(dir.join("Vacances .mp4").is_file());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn half_an_emoji_does_not_lose_the_list() {
+        for (json, title) in [
+            (r#"{"t":"Vacances \ud83d"}"#, "Vacances "),
+            (r#"{"t":"\ude00a \uD83D\uDE00 \ud83d\ud83d\ude00"}"#, "a \u{1f600} \u{1f600}"),
+            // Une vraie barre, suivie de lettres, n'est pas un code.
+            (r#"{"t":"\\ud83d \ud83d\\ude00"}"#, r"\ud83d \ude00"),
+        ] {
+            assert_eq!(s(&read_json(json.as_bytes()).unwrap(), "t").as_deref(), Some(title), "{json}");
+        }
+        assert!(read_json(br#"{"t":"\ud83"#).is_err());
+    }
+
+    #[test]
+    fn a_file_changed_by_the_site_starts_again() {
+        let dir = std::env::temp_dir().join(format!("ydl-changed-{}", std::process::id()));
+        let part = dir.join("00001-137+140").join("a.f137.mp4.part");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, "x").unwrap();
+        let mut w = WorkDir { path: dir.clone(), record: dir.join("note"), sizes: HashMap::new() };
+        assert!(!w.changed("a", 5e6) && !w.changed("a", 5e6) && !w.changed("b", 9.0) && !w.changed("a", 5e6 - 60.0));
+        assert!(w.changed("a", 6e6));
+        assert!(w.restart() && dir.is_dir() && !part.parent().unwrap().exists());
+        assert!(!w.changed("a", 5e6), "tout est oublié");
+    }
+
+    #[test]
+    fn a_stopped_playlist_skips_what_it_has() {
+        assert_eq!(placed_file(r"site a|b|C:\V\Titre.mp4"), Path::new(r"C:\V\Titre.mp4"));
+        assert!(!placed_file("illisible").is_file());
+        let skips = |more: Value| build_args(&job(more)).contains(&ARCHIVE.to_string());
+        assert!(!skips(serde_json::json!({})) && skips(serde_json::json!({"placed": "youtube a\n"})));
     }
 
     #[test]

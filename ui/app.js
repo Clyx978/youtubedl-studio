@@ -55,7 +55,7 @@ let known = new Map();    // playlist : vidéos analysées pour estimer la taill
 let sampling = false;
 let lastError = null;     // erreur affichée dans l'aperçu
 const jobs = new Map();   // id -> job
-let lastClip = "";
+let lastClip = "";        // dernier lien du presse-papiers utilisé ou proposé : ne pas le proposer encore
 let analyzedUrl = "";     // lien de l'aperçu affiché ou en cours
 
 // ---------------------------------------------------------------------------
@@ -376,7 +376,7 @@ urlInput.addEventListener("keydown", (e) => { if (e.key === "Enter") analyze(); 
 urlInput.addEventListener("paste", (e) => {
   const text = (e.clipboardData?.getData("text") || "").trim();
   if (!isUrl(text)) return;
-  e.preventDefault(); urlInput.value = text; analyze();
+  e.preventDefault(); urlInput.value = lastClip = text; analyze();
 });
 
 // Lien effacé ou modifié : son analyse, ou celle en cours, n'a plus lieu d'être.
@@ -396,7 +396,7 @@ async function pasteFromClipboard() {
   text = text.trim();
   if (!text) { toast(L("Le presse-papiers est vide.")); return; }
   if (!isUrl(text) && !isSearch(text)) { toast(L("Ce n'est pas un lien valide (il doit commencer par http)."), "err"); return; }
-  urlInput.value = text;
+  urlInput.value = lastClip = text;
   if (isUrl(text)) { analyze(); return; }
   // Des mots : rien ne part sur internet sans Entrée, le presse-papiers peut contenir un mot de passe.
   urlInput.dispatchEvent(new Event("input")); urlInput.focus();
@@ -463,7 +463,8 @@ const COOKIES_UNREADABLE = /DPAPI|cookies? database|failed to decrypt|unsupporte
 
 // Traduit les erreurs fréquentes de yt-dlp. `login` : la connexion peut aider.
 function explain(msg) {
-  const m = String(msg || "");
+  // Sans les liens ni les chemins : un titre ou un dossier « Members Only » passerait pour l'erreur.
+  const m = String(msg || "").replace(/https?:\/\/\S+/g, "").replace(/\S*\\[^:\n]*/g, "");
   if (/SESSION_REQUISE/.test(m)) return { text: L("Votre session YouTube n'est plus active. Reconnectez-vous pour continuer."), login: true };
   if (/not a bot/i.test(m)) {
     return settings.cookiesBrowser && !(settings.cookiesBrowser === "auto" && !loggedIn)
@@ -477,12 +478,12 @@ function explain(msg) {
   if (/rate.limited by YouTube/i.test(m)) return { text: L("YouTube limite votre connexion après beaucoup de téléchargements. Attendez environ une heure, puis réessayez."), login: false };
   if (/getaddrinfo failed|failed to resolve|network is unreachable/i.test(m)) return { text: L("Pas de connexion internet. Vérifiez-la, puis réessayez."), login: false };
   if (/no space left/i.test(m)) return { text: L("Le disque est plein. Libérez de la place, puis réessayez."), login: false };
-  if (/HTTP Error 403/i.test(m)) return { text: L("YouTube a refusé le téléchargement. Cliquez sur « Mettre à jour » en haut, puis réessayez."), login: false };
+  if (/HTTP Error 403/i.test(m)) return { text: L("Le site a refusé le téléchargement. Cliquez sur « Mettre à jour » en haut, puis réessayez."), login: false };
   if (/HTTP Error 429|too many requests/i.test(m)) return { text: L("Ce site reçoit trop de demandes de votre connexion. Attendez quelques minutes, puis réessayez."), login: false };
   if (/in your country|from your location|geo.?restrict/i.test(m)) return { text: L("Cette vidéo n'est pas disponible dans votre pays. Si vous utilisez un VPN, essayez sans."), login: false };
   if (/premieres? (in|will)|live event will begin/i.test(m)) return { text: L("Cette vidéo n'est pas encore diffusée. Réessayez une fois la diffusion terminée."), login: false };
   if (/(video|recording) (is )?(un|not |no longer |isn.t )available|video has been removed|(playlist|channel) does not exist|Incomplete YouTube ID|page: HTTP Error 404/i.test(m)) return { text: L("Vidéo ou playlist introuvable : elle a sans doute été supprimée, ou le lien est incomplet."), login: false };
-  return { text: Lmsg(m), login: false };
+  return { text: Lmsg(msg), login: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -819,7 +820,7 @@ function baseRequest() {
     embedChapters: settings.embedChapters, subtitles: settings.subtitles, subLangs: settings.subLangs.trim() || defaultSubs(),
     sponsorblock: settings.sponsorblock, cookiesBrowser: settings.cookiesBrowser, rateLimit: parseRate(settings.rateLimit),
     fragments: +settings.fragments || 1, keepMtime: settings.keepMtime,
-    sectionStart: "", sectionEnd: "", subfolder: null, index: null, item: null,
+    sectionStart: "", sectionEnd: "", subfolder: null, index: null, item: null, placed: "",
   };
 }
 
@@ -874,7 +875,7 @@ $("#btn-download").addEventListener("click", () => {
 
 /** Ajoute à la file, sauf ce qui y attend déjà : double-clic, ou reprise d'un lien remis depuis. */
 function enqueue(list) {
-  const same = (q) => JSON.stringify({ ...q, id: 0, cookiesBrowser: 0 });
+  const same = (q) => JSON.stringify({ ...q, id: 0, cookiesBrowser: 0, placed: 0 });
   const waiting = new Set([...jobs.values()].filter((j) => j.status === "queued" || ACTIVE.includes(j.status)).map((j) => same(j.req)));
   const add = list.filter((a) => { const key = same(a.req); return !waiting.has(key) && waiting.add(key); });
   if (!add.length) { toast(L("Déjà dans la file d'attente.")); return; }
@@ -899,9 +900,10 @@ function saveJob(j) {
   // Le stockage est limité (5 millions de caractères) : laisser de la place aux réglages.
   if (keep === !!j.saved || (keep && localStorage.length > 5000)) return;
   j.saved = keep;
-  if (keep) store(SAVED + j.id, { order: order++, title: j.title, duration: j.duration, thumb: j.thumb, req: j.req });
+  if (keep) { j.order = order++; writeJob(j); }
   else localStorage.removeItem(SAVED + j.id);
 }
+function writeJob(j) { store(SAVED + j.id, { order: j.order, title: j.title, duration: j.duration, thumb: j.thumb, req: j.req }); }
 function removeJob(j) {
   jobs.delete(j.id);
   if (j.failed) invoke("forget_download", { id: j.id }).catch(() => {}); // efface le début gardé pour « Réessayer »
@@ -915,12 +917,18 @@ const downloaded = new Set(Array.isArray(doneList) ? doneList.filter((k) => type
 const doneKey = (v, mode) => `${videoId(v.url) || `${v.url} ${v.item || ""}`.trim()} ${mode}`;
 const already = (v) => downloaded.has(doneKey(v, settings.mode));
 function remember(j) {
+  // Refait à la main depuis la dernière fois : « Reprendre » n'a plus à le proposer.
+  const same = (q) => [doneKey(q, q.mode), q.sectionStart, q.sectionEnd].join();
+  leftovers.filter((s) => same(s.req) === same(j.req)).forEach((s) => localStorage.removeItem(s.key));
+  leftovers = leftovers.filter((s) => same(s.req) !== same(j.req)); renderLeftovers();
   // Un extrait n'est pas toute la vidéo, et une playlist prise d'un bloc (plus de 2 flux) peut s'allonger.
-  if (j.req.sectionStart || j.req.sectionEnd || j.stream > 2 || /[?&]list=/.test(j.req.url)) return;
+  if (j.req.sectionStart || j.req.sectionEnd || j.req.placed || j.stream > 2 || /[?&]list=/.test(j.req.url)) return;
   const key = doneKey(j.req, j.mode);
   downloaded.delete(key); downloaded.add(key);
   for (const k of downloaded) { if (downloaded.size <= 10000) break; downloaded.delete(k); }
   store(DONE, [...downloaded]);
+  // Cochée à la main, elle le resterait : le prochain « Télécharger » la reprendrait.
+  if (info?.kind === "playlist" && j.mode === settings.mode) info.entries.forEach((e, i) => { if (doneKey(e, j.mode) === key) selected.delete(i); });
   markDone();
 }
 
@@ -976,7 +984,7 @@ function pump() {
     j.status = "starting"; running++;
     startJob(j).catch((err) => {
       if (tryNextSession(j, String(err))) return;
-      j.status = j.cancelled ? "cancelled" : "error"; j.message = failure(j, String(err)); renderJob(j); pump(); notifyEnd(); updateStats();
+      j.status = j.cancelled ? "cancelled" : "error"; j.message = j.cancelled ? null : failure(j, String(err)); renderJob(j); pump(); notifyEnd(); updateStats();
     });
     renderJob(j);
   }
@@ -1020,6 +1028,8 @@ listen("dl-progress", (ev) => {
     status: p.status, speed: p.speed, eta: p.eta, downloaded: p.downloaded, total: p.total,
     stream: p.stream, stage: p.stage, file: p.file || j.file, message: p.status === "error" ? failure(j, p.message) : p.message, resolution: p.resolution,
   });
+  // Vidéos d'une playlist déjà rangées : « Réessayer » et « Reprendre » ne les referont pas.
+  if (p.placed) { j.req.placed = p.placed; if (j.saved) writeJob(j); }
   // Taille inconnue du site : pas de pourcentage, plutôt que « 0 % » jusqu'à la fin.
   if (p.percent != null || p.status === "downloading") j.percent = p.percent;
   renderJob(j);
@@ -1094,7 +1104,7 @@ function jobHtml(j) {
       <div class="bar"><span style="width:${pct}%"></span></div>
       <div class="jsub"><span class="st">${esc(statusText(j))}</span><span>${esc(describe(j.req))}${j.mode === "video" && j.status === "done" && j.resolution ? ` · <b>${esc(j.resolution)}</b>` : ""}</span><span class="sp">${esc(right)}</span></div>
       ${j.status === "error" && j.message ? `<div class="err">${esc(explain(j.message).text)}${explain(j.message).login ? `<br><button class="btn small" data-login>${esc(L("Se connecter à YouTube"))}</button>` : ""}</div>` : ""}
-      ${j.status === "done" && j.message ? `<div class="err">${esc(Lmsg(j.message))}</div>` : ""}
+      ${["done", "cancelled"].includes(j.status) && j.message ? `<div class="err">${esc(Lmsg(j.message))}</div>` : ""}
     </div>`;
 }
 
@@ -1194,7 +1204,9 @@ $("#queue-list").addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
   if (!b) return;
   const j = jobs.get(b.closest(".job").dataset.id);
-  if (!j) return;
+  // Fin d'un double-clic : la ligne visée est partie, une autre a pris sa place sous la souris. Les clics
+  // suivants d'une série passent, sauf pour arrêter un téléchargement ou retirer un échec.
+  if (!j || e.detail === 2 || (e.detail > 2 && (b.dataset.act === "cancel" || j.status === "error"))) return;
   switch (b.dataset.act) {
     case "cancel":
       j.cancelled = true;
@@ -1216,13 +1228,16 @@ $("#btn-retry-all").addEventListener("click", () => {
   for (const j of jobs.values()) if (j.status === "error") retryJob(j);
   pump();
 });
-$("#btn-clear").addEventListener("click", () => {
+// Fin d'un double-clic, parfois commencé sur un bouton qui vient de disparaître : ne rien perdre.
+$("#btn-clear").addEventListener("click", (e) => {
+  if (e.detail > 1) return;
   const ended = (...s) => [...jobs.values()].filter((j) => s.includes(j.status));
   const fine = ended("done", "cancelled");
   (fine.length ? fine : ended("error")).forEach(removeJob); // les échecs en dernier : on peut encore les réessayer
   renderQueue();
 });
-$("#btn-cancel-all").addEventListener("click", () => {
+$("#btn-cancel-all").addEventListener("click", (e) => {
+  if (e.detail > 1) return;
   for (const j of jobs.values()) {
     if (j.status === "queued") { j.cancelled = true; j.status = "cancelled"; renderJob(j); }
     else if (ACTIVE.includes(j.status)) { j.cancelled = true; invoke("cancel_download", { id: j.id }); }
