@@ -251,6 +251,7 @@ const TR = {
   "Sans titre": ["Untitled", "Sin título", "Ohne Titel", "Sem título"],
   "Erreur inconnue": ["Unknown error", "Error desconocido", "Unbekannter Fehler", "Erro desconhecido"],
   "Choisissez un dossier de destination.": ["Choose a destination folder.", "Elige una carpeta de destino.", "Wählen Sie einen Zielordner.", "Escolha uma pasta de destino."],
+  "L'affichage s'était arrêté : l'app l'a rouvert.": ["The display had stopped: the app reopened it.", "La pantalla se había detenido: la app la ha vuelto a abrir.", "Die Anzeige war ausgefallen: Die App hat sie wieder geöffnet.", "A tela tinha parado: o app a reabriu."],
   "L'app se ferme.": ["The app is closing.", "La app se está cerrando.", "Die App wird geschlossen.", "O app está fechando."],
   "Échec : {0}": ["Failed: {0}", "Error: {0}", "Fehlgeschlagen: {0}", "Falhou: {0}"],
   "Téléchargements réussis : {0} · en erreur : {1}": ["Downloads completed: {0} · failed: {1}", "Descargas completadas: {0} · con error: {1}", "Downloads fertig: {0} · fehlgeschlagen: {1}", "Downloads concluídos: {0} · com erro: {1}"],

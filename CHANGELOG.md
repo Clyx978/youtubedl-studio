@@ -1,5 +1,16 @@
 # Historique des versions
 
+## 1.8.2 — 24 décembre 2026
+
+Ouverture sans page blanche, app plus réactive.
+
+- La fenêtre est sombre dès l'ouverture : plus de page blanche. Pareil quand on l'agrandit, et pour la fenêtre de connexion.
+- Les versions de yt-dlp et de FFmpeg sont vérifiées environ une demi-seconde plus tôt. En attendant, celles de la dernière fois s'affichent en gris.
+- Grosse file d'attente ou longue playlist : les clics répondent 2 à 4 fois plus vite, et l'app occupe beaucoup moins le processeur.
+- Si l'affichage s'arrête tout seul (souvent à cause d'un logiciel comme RivaTuner), l'app le rouvre au lieu de rester vide. Les téléchargements en cours finissent d'abord.
+- Un arrêt de l'affichage au mauvais moment ne bloque plus l'app.
+- Les réglages et la file sont enregistrés plus vite : un arrêt brutal ne les perd presque plus.
+
 ## 1.8.1 — 24 décembre 2026
 
 Corrections après une chasse aux bugs, chacun reproduit puis vérifié.

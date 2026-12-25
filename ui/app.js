@@ -188,14 +188,22 @@ $("#setup-retry").addEventListener("click", async () => {
   else { ready(); refreshTools().then(lookForUpdates); }
 });
 
+/** `last` : versions de la dernière fois, avec « … » et sans point vert tant que la vérification n'a pas répondu. */
+function renderTools(t, last = false) {
+  const set = (id, version, txt, none) => {
+    if (last && typeof version !== "string") return;
+    const p = $(id); p.className = `pill ${last ? "" : version ? "ok" : "bad"}`; p.innerHTML = `<i></i>${esc(version ? txt : none)}${last ? "…" : ""}`;
+  };
+  set("#pill-ytdlp", t.ytdlp, `yt-dlp ${t.ytdlp}`, L("{0} introuvable", "yt-dlp"));
+  set("#pill-ffmpeg", t.ffmpeg, `ffmpeg ${String(t.ffmpeg).replace(/-.*$/, "")}`, L("{0} introuvable", "ffmpeg"));
+  set("#pill-js", t.jsRuntime, `JS${lang === "fr" ? " " : ""}: ${t.jsRuntime}`, L("Pas de runtime JS"));
+}
+
 async function refreshTools() {
   const t = await invoke("check_tools");
   renderSession(t.browsers || []);
   if (t.missing && t.missing.length && !setupRunning && $("#setup").classList.contains("hidden")) runSetup(t.missing);
-  const set = (id, ok, txt) => { const p = $(id); p.className = `pill ${ok ? "ok" : "bad"}`; p.innerHTML = `<i></i>${esc(txt)}`; };
-  set("#pill-ytdlp", !!t.ytdlp, t.ytdlp ? `yt-dlp ${t.ytdlp}` : L("{0} introuvable", "yt-dlp"));
-  set("#pill-ffmpeg", !!t.ffmpeg, t.ffmpeg ? `ffmpeg ${t.ffmpeg.replace(/-.*$/, "")}` : L("{0} introuvable", "ffmpeg"));
-  set("#pill-js", !!t.jsRuntime, t.jsRuntime ? `JS${lang === "fr" ? " " : ""}: ${t.jsRuntime}` : L("Pas de runtime JS"));
+  renderTools(t); store("ytdl-tools", { ytdlp: t.ytdlp, ffmpeg: t.ffmpeg, jsRuntime: t.jsRuntime });
   $("#pill-js").title = L("Runtime JavaScript utilisé par yt-dlp pour YouTube");
   if (t.app) $("#app-version").textContent = ` · v${t.app}`;
   if (t.app) appVersion = t.app;
@@ -880,7 +888,7 @@ function enqueue(list) {
   const add = list.filter((a) => { const key = same(a.req); return !waiting.has(key) && waiting.add(key); });
   if (!add.length) { toast(L("Déjà dans la file d'attente.")); return; }
   add.forEach((a) => {
-    const id = uid();
+    const id = a.id || uid();
     jobs.set(id, { id, title: a.title, duration: a.duration, thumb: a.thumb, mode: a.req.mode, status: "queued", percent: 0, req: { ...a.req, id } });
   });
   toast(add.length > 1 ? L("{0} téléchargements ajoutés à la file", add.length) : L("Ajouté à la file d'attente"), "ok");
@@ -1023,7 +1031,7 @@ listen("dl-progress", (ev) => {
   if (p.status === "error") { j.failed = true; if (tryNextSession(j, p.message)) return; }
   if (p.status === "done" && j.chain) lastGood = j.chain[j.attempt || 0];
   if (j.status === "starting" && p.status === "downloading") timer.start(j, (p.percent || 0) / 100); // repris là où il avait échoué
-  const wasActive = ACTIVE.includes(j.status);
+  const before = j.status;
   Object.assign(j, {
     status: p.status, speed: p.speed, eta: p.eta, downloaded: p.downloaded, total: p.total,
     stream: p.stream, stage: p.stage, file: p.file || j.file, message: p.status === "error" ? failure(j, p.message) : p.message, resolution: p.resolution,
@@ -1032,14 +1040,31 @@ listen("dl-progress", (ev) => {
   if (p.placed) { j.req.placed = p.placed; if (j.saved) writeJob(j); }
   // Taille inconnue du site : pas de pourcentage, plutôt que « 0 % » jusqu'à la fin.
   if (p.percent != null || p.status === "downloading") j.percent = p.percent;
+  if (before === "downloading" && j.status === before) { drawSoon(j); return; }
   renderJob(j);
-  if (wasActive && !ACTIVE.includes(j.status)) {
+  if (ACTIVE.includes(before) && !ACTIVE.includes(j.status)) {
     if (j.status === "done") remember(j);
     pump();
     notifyEnd();
   }
   updateStats();
 });
+
+// Avancements : dessinés ensemble, 8 fois par seconde en tout et non pour chaque vidéo. La minuterie ne sert
+// qu'au dernier : fenêtre réduite, Windows la ralentit, et la barre des tâches s'arrêterait.
+const moved = new Set();
+let drawnAt = 0, drawTimer = 0;
+function drawSoon(j) {
+  moved.add(j);
+  if (performance.now() - drawnAt > 120) draw();
+  else drawTimer ||= setTimeout(draw, 120);
+}
+function draw() {
+  clearTimeout(drawTimer); drawTimer = 0; drawnAt = performance.now();
+  for (const j of moved) if (j.status === "downloading") renderJob(j); // sinon, déjà dessiné
+  moved.clear();
+  updateStats();
+}
 
 /** Une fois la file vide : bilan de ce qui n'a pas encore été annoncé. */
 function notifyEnd() {
@@ -1268,6 +1293,13 @@ bindInput("#opt-parallel", "parallel", true);
 ["#opt-start", "#opt-end"].forEach((id) => $(id).addEventListener("input", updateDownloadBtn));
 setMode(settings.mode);
 renderDest(); renderLeftovers();
+// L'affichage s'était arrêté sans l'app. Le moteur a fini ce qui était en cours, et garde le début de ce qui a échoué.
+if (window.reopened) {
+  leftovers.forEach((s) => { s.id = s.key.slice(SAVED.length); });
+  leftovers.filter((s) => window.reopened.includes(s.id)).forEach((s) => remember({ req: s.req, mode: s.req.mode }));
+  toast(L("L'affichage s'était arrêté : l'app l'a rouvert."));
+}
+renderTools(safeParse(localStorage.getItem("ytdl-tools")), true);
 refreshAccount().catch(() => {});
 refreshTools().catch((e) => toast(Lmsg(e), "err")).then(lookForUpdates);
 

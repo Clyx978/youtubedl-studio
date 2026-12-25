@@ -2,7 +2,7 @@
 // Sources possibles : un navigateur déjà connecté, ou la connexion faite dans
 // l'app (page Google officielle, cookies gardés par WebView2). L'interface les
 // essaie dans l'ordre de `session_sources`.
-use crate::data_dir;
+use crate::{data_dir, main_window};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,7 +42,7 @@ pub fn clean_leftovers() {
 
 /// Ne pas appeler depuis le fil principal (blocage de WebView2 sous Windows).
 fn youtube_cookies(app: &AppHandle) -> Vec<Cookie<'static>> {
-    app.get_webview_window("main")
+    main_window(app)
         .and_then(|w| w.cookies_for_url("https://www.youtube.com/".parse().unwrap()).ok())
         .unwrap_or_default()
 }
@@ -278,7 +278,7 @@ fn dotted(c: &Cookie<'static>) -> Cookie<'static> {
 /// Efface la session et renvoie ses cookies. WebView2 efface un peu après avoir
 /// répondu : attend que ce soit fait.
 fn forget(app: &AppHandle) -> Vec<Cookie<'static>> {
-    let Some(w) = app.get_webview_window("main") else { return vec![] };
+    let Some(w) = main_window(app) else { return vec![] };
     let mut cookies = w.cookies().unwrap_or_default();
     cookies.retain(|c| domain(c).ends_with("youtube.com") || domain(c).contains("google."));
     for c in &cookies {
@@ -296,7 +296,10 @@ fn forget(app: &AppHandle) -> Vec<Cookie<'static>> {
 
 /// Remet la session d'avant après une connexion abandonnée.
 fn restore(app: &AppHandle, cookies: Vec<Cookie<'static>>) {
-    let Some(w) = app.get_webview_window("main") else { return };
+    while crate::LOST.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(200)); // la fenêtre qui remplacera l'actuelle la recevra
+    }
+    let Some(w) = main_window(app) else { return };
     if !is_logged_in(&cookies) {
         return;
     }
@@ -335,6 +338,8 @@ pub async fn youtube_login(app: AppHandle) -> Result<bool, String> {
         let before = forget(&app);
         let window = WebviewWindowBuilder::new(&app, "login", WebviewUrl::External(LOGIN_URL.parse().unwrap()))
             .title(login_title())
+            .theme(Some(tauri::Theme::Dark)) // la page de Google suit ce thème : pas de blanc avant elle
+            .background_color(tauri::window::Color(11, 11, 18, 255))
             .inner_size(540.0, 760.0)
             .center()
             .on_navigation(|u| matches!(u.scheme(), "https" | "about" | "blob" | "data"))

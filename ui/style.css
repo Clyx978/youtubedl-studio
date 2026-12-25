@@ -129,6 +129,7 @@ kbd {
   background: var(--panel); border: 1px solid var(--line); border-radius: 20px;
   box-shadow: 0 20px 50px rgba(0, 0, 0, .35);
   min-height: 0;
+  contain: strict; /* un texte qui change dans une colonne ne fait pas recalculer l'autre */
 }
 .compose { padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
 .compose::-webkit-scrollbar, .queue-list::-webkit-scrollbar, .pl-list::-webkit-scrollbar { width: 8px; }

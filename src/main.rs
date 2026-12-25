@@ -10,9 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, State};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use tauri::utils::config::WindowConfig;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WebviewWindowBuilder};
+use webview2_com::{Microsoft::Web::WebView2::Win32::*, ProcessFailedEventHandler};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -243,13 +245,16 @@ struct ToolStatus {
 
 fn tool_status() -> ToolStatus {
     // Trop ancien : compté comme absent, l'app installe alors le sien.
-    let (ytdlp, ffmpeg, ffprobe, js_runtime) = std::thread::scope(|s| {
+    // L'app crée un processus à la fois, et un antivirus relit souvent chacun en entier (ffmpeg : 0,4 s).
+    // yt-dlp, le plus long à répondre, part donc le premier, et ffmpeg en dernier.
+    let (ytdlp, browsers, js_runtime, ffmpeg, ffprobe) = std::thread::scope(|s| {
         let y = s.spawn(|| find_tool("yt-dlp").and_then(|p| version_of(&p, &["--version"], 0)).filter(|v| at_least(v, MIN_YTDLP)));
+        let browsers = session::installed_browsers();
+        let j = js_runtime().map(|(k, _)| k.to_string());
         let f = s.spawn(|| find_tool("ffmpeg").and_then(|p| version_of(&p, &["-hide_banner", "-version"], 2)));
         // yt-dlp ne cherche ffprobe qu'à côté de ffmpeg. Lancé aussi : abîmé, il ferait échouer tous les extraits.
         let p = s.spawn(|| find_tool("ffmpeg").and_then(|p| version_of(&p.parent()?.join("ffprobe.exe"), &["-hide_banner", "-version"], 2)));
-        let j = js_runtime().map(|(k, _)| k.to_string());
-        (y.join().unwrap_or(None), f.join().unwrap_or(None), p.join().unwrap_or(None), j)
+        (y.join().unwrap_or(None), browsers, j, f.join().unwrap_or(None), p.join().unwrap_or(None))
     });
     let mut missing = Vec::new();
     if ytdlp.is_none() {
@@ -265,7 +270,7 @@ fn tool_status() -> ToolStatus {
         .or_else(dirs::home_dir)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    ToolStatus { ytdlp, ffmpeg, js_runtime, app: env!("CARGO_PKG_VERSION"), missing, browsers: session::installed_browsers(), default_dir }
+    ToolStatus { ytdlp, ffmpeg, js_runtime, app: env!("CARGO_PKG_VERSION"), missing, browsers, default_dir }
 }
 
 #[tauri::command]
@@ -462,9 +467,18 @@ fn install_one(app: &AppHandle, component: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Une installation à la fois : l'affichage peut être rouvert pendant l'une d'elles.
+static INSTALLING: Mutex<()> = Mutex::new(());
+
 #[tauri::command]
-async fn install_tools(app: AppHandle, components: Vec<String>) -> Result<(), String> {
+async fn install_tools(app: AppHandle, mut components: Vec<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _one = INSTALLING.try_lock().unwrap_or_else(|_| {
+            let one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+            let missing = tool_status().missing; // la précédente a fait le reste
+            components.retain(|c| missing.contains(c));
+            one
+        });
         together(&components, |c| {
             install_one(&app, c).inspect_err(|e| {
                 let _ = app.emit(
@@ -641,6 +655,7 @@ fn update_app(app: &AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
         let result = update_found_ytdlp();
         // Celui du PC ne peut pas toujours suivre (Python trop ancien, dossier protégé) :
         // l'app prend alors sa propre copie, qui passe avant.
@@ -1026,6 +1041,7 @@ struct Downloads {
     asking: Arc<AtomicBool>,  // question « quitter ? » affichée
     closing: Arc<AtomicBool>, // l'app se ferme : ne plus rien lancer
     partial: Arc<Mutex<HashMap<String, WorkDir>>>, // coupés en route : « Réessayer » les reprend
+    done: Mutex<Vec<String>>, // terminés depuis l'ouverture
 }
 
 fn sanitize(name: &str) -> String {
@@ -1756,6 +1772,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         match result {
             // Annulé trop tard : le fichier est déjà rangé, autant le dire.
             Ok(f) => {
+                app.state::<Downloads>().done.lock().unwrap().push(id);
                 p.status = "done".into();
                 p.message = incomplete.or(no_sponsors).or(no_subs.map(String::from));
                 p.percent = Some(100.0);
@@ -1779,6 +1796,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
 #[link(name = "kernel32")]
 extern "system" {
     fn SetThreadExecutionState(flags: u32) -> u32;
+    fn GetCurrentThreadId() -> u32;
 }
 const ES_CONTINUOUS: u32 = 0x8000_0000;
 const ES_SYSTEM_REQUIRED: u32 = 1;
@@ -1874,6 +1892,9 @@ fn read_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
+/// Tout ce que l'app a lancé, elle comprise. Windows le ferme à la fin de l'app.
+static CHILDREN: OnceLock<win32job::Job> = OnceLock::new();
+
 /// Lie yt-dlp et ffmpeg à l'app : Windows les arrête avec elle, même si elle est
 /// fermée de force (mise à jour, plantage).
 fn stop_children_with_app() -> Result<(), win32job::JobError> {
@@ -1882,7 +1903,7 @@ fn stop_children_with_app() -> Result<(), win32job::JobError> {
     info.limit_kill_on_job_close();
     job.set_extended_limit_info(&info)?;
     job.assign_current_process()?;
-    std::mem::forget(job); // Windows le fermera à la fin de l'app
+    let _ = CHILDREN.set(job);
     Ok(())
 }
 
@@ -1930,7 +1951,7 @@ fn confirm_close(app: AppHandle) {
 /// Ferme la fenêtre d'abord : `exit` arrête tout de suite, avant que WebView2 ait
 /// enregistré la session YouTube et les derniers réglages.
 fn quit(app: &AppHandle) {
-    if !app.get_webview_window("main").is_some_and(|w| w.destroy().is_ok()) {
+    if !main_window(app).is_some_and(|w| w.destroy().is_ok()) {
         leave(app);
     }
 }
@@ -1942,17 +1963,218 @@ fn leave(app: &AppHandle) {
     app.exit(0);
 }
 
+// ---------------------------------------------------------------------------
+// Fenêtre
+// ---------------------------------------------------------------------------
+// WebView2, qui dessine l'interface, est un programme à part. Il peut s'arrêter sans l'app, surtout
+// à cause d'un logiciel qui s'affiche par-dessus les autres (RivaTuner) : la fenêtre resterait vide.
+
+/// Numéro de la fenêtre de l'app : une autre la remplace quand son affichage s'arrête.
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// Affichage arrêté : plus de page, et la session YouTube est illisible.
+static LOST: AtomicBool = AtomicBool::new(false);
+static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
+
+fn window_label(number: usize) -> String {
+    format!("main-{number}")
+}
+
+fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window(&window_label(WINDOW.load(Ordering::Relaxed)))
+}
+
+fn open_window(app: &AppHandle, mut config: WindowConfig) -> tauri::Result<()> {
+    let number = WINDOW.load(Ordering::Relaxed) + 1;
+    config.label = window_label(number);
+    let mut window = WebviewWindowBuilder::from_config(app, &config)?;
+    if number > 1 {
+        // La page d'avant n'a pas vu finir ces téléchargements.
+        let done = serde_json::json!(*app.state::<Downloads>().done.lock().unwrap());
+        window = window.initialization_script(format!("window.reopened = {done};"));
+    }
+    // WebView2 peut mourir juste ici : son absence est alors le seul signe, car l'appel ne revient pas.
+    let (opened, opening) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut absent = 0; // secondes
+        while absent < 10 {
+            if opening.recv_timeout(std::time::Duration::from_secs(1)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            let alone = CHILDREN.get().and_then(|c| c.query_process_id_list().ok()).is_some_and(|l| l.len() == 1);
+            absent = if alone { absent + 1 } else { 0 };
+        }
+        stop_waiting();
+    });
+    let window = window.build()?;
+    drop(opened);
+    WINDOW.store(number, Ordering::Relaxed);
+    LOST.store(false, Ordering::Relaxed);
+    let app = app.clone();
+    window.with_webview(move |view| {
+        let app2 = app.clone();
+        let failed = ProcessFailedEventHandler::create(Box::new(move |_, event| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+            if let Some(e) = event {
+                unsafe { e.ProcessFailedKind(&mut kind)? };
+            }
+            match kind {
+                COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+                    let app3 = app2.clone();
+                    std::thread::spawn(move || {
+                        let (free, waiting) = mpsc::channel::<()>();
+                        let _ = app3.run_on_main_thread(move || drop(free));
+                        if waiting.recv_timeout(std::time::Duration::from_secs(3)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                            stop_waiting();
+                        }
+                    });
+                    replace_window(&app2, number)
+                }
+                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => check_page(&app2, number),
+                _ => {} // les autres, WebView2 les relance lui-même
+            }
+            Ok(())
+        }));
+        let watched = unsafe { view.controller().CoreWebView2().and_then(|w| w.add_ProcessFailed(&failed, &mut 0)) };
+        if watched.is_err() {
+            replace_window(&app, number); // déjà arrêté
+        }
+    })
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> *mut std::ffi::c_void;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn PostThreadMessageW(thread: u32, message: u32, w: usize, l: isize) -> i32;
+}
+const WM_QUIT: u32 = 0x12;
+const SM_SHUTTINGDOWN: i32 = 0x2000;
+
+/// Mort, WebView2 ne répond pas à ce que l'app venait de lui demander, et le fil principal attendrait
+/// sans fin. Ce message arrête cette attente, qui rend une erreur. En dehors d'elle, il fermerait l'app.
+fn stop_waiting() {
+    unsafe { PostThreadMessageW(MAIN_THREAD.load(Ordering::Relaxed), WM_QUIT, 0, 0) };
+}
+
+/// Page occupée, ou bloquée pour de bon ? Elle ne répond que si elle avance encore.
+fn check_page(app: &AppHandle, number: usize) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let (tx, rx) = mpsc::channel();
+        if let Some(w) = main_window(&app) {
+            let _ = w.eval_with_callback("0", move |_| {
+                let _ = tx.send(());
+            });
+        }
+        if rx.recv_timeout(std::time::Duration::from_secs(20)) == Err(mpsc::RecvTimeoutError::Timeout) {
+            replace_window(&app, number);
+        }
+    });
+}
+
+/// Rouvre l'affichage, à la même place. Les téléchargements en cours finissent d'abord : la page
+/// perdue ne les suit plus, mais rien ne les arrête. Réduite, la fenêtre attend d'être rouverte.
+fn replace_window(app: &AppHandle, number: usize) {
+    if number != WINDOW.load(Ordering::Relaxed) || LOST.swap(true, Ordering::Relaxed) {
+        return; // déjà remplacée, ou en train de l'être
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        static TIMES: Mutex<Vec<std::time::Instant>> = Mutex::new(Vec::new());
+        let mut times = TIMES.lock().unwrap();
+        let state = app.state::<Downloads>();
+        let busy = || !state.map.lock().unwrap().is_empty();
+        let shutdown = || unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0; // Windows ferme tout, WebView2 aussi
+        let old = main_window(&app);
+        if let Some(w) = old.as_ref().filter(|_| busy()) {
+            let _ = w.set_title(tr([
+                "YoutubeDL Studio : l'affichage revient à la fin des téléchargements",
+                "YoutubeDL Studio: the display comes back when the downloads finish",
+                "YoutubeDL Studio: la pantalla vuelve cuando terminen las descargas",
+                "YoutubeDL Studio: Die Anzeige kommt nach den Downloads zurück",
+                "YoutubeDL Studio: a tela volta quando os downloads terminarem",
+            ]));
+        }
+        loop {
+            while busy() || shutdown() || state.closing.load(Ordering::Relaxed) || old.as_ref().is_some_and(|w| w.is_minimized().unwrap_or(false)) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            times.retain(|t| t.elapsed().as_secs() < 60);
+            if times.len() == 2 {
+                return give_up(&app);
+            }
+            let mut config = app.config().app.windows[0].clone();
+            if let Some(w) = &old {
+                // Derrière une autre, la fenêtre y reste.
+                let front = unsafe { GetForegroundWindow() };
+                config.focus = app.webview_windows().values().any(|w| w.hwnd().is_ok_and(|h| h.0 == front));
+                config.maximized = w.is_maximized().unwrap_or(false);
+                if let (Ok(at), Ok(size), Ok(scale)) = (w.outer_position(), w.inner_size(), w.scale_factor()) {
+                    let inside = if config.maximized { 100 } else { 0 }; // agrandie, son coin dépasse de l'écran
+                    (config.center, config.x, config.y) = (false, Some((at.x + inside) as f64 / scale), Some((at.y + inside) as f64 / scale));
+                    if !config.maximized {
+                        (config.width, config.height) = (size.width as f64 / scale, size.height as f64 / scale);
+                    }
+                }
+            }
+            let maximized = config.maximized;
+            let opened = open_window(&app, config).is_ok();
+            times.push(std::time::Instant::now());
+            if opened {
+                if let Some(w) = main_window(&app).filter(|_| maximized) {
+                    let _ = w.maximize(); // sinon oublié quand elle s'ouvre derrière une autre
+                }
+                // La connexion à YouTube, vide elle aussi, est abandonnée : la session d'avant revient.
+                for w in [old, app.get_webview_window("login")].into_iter().flatten() {
+                    let _ = w.destroy();
+                }
+                return;
+            }
+        }
+    });
+}
+
+/// L'affichage s'arrête à chaque fois : insister ne servirait à rien.
+fn give_up(app: &AppHandle) {
+    if let Some(w) = main_window(app) {
+        let _ = w.hide();
+    }
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("YoutubeDL Studio")
+        .set_description(tr([
+            "L'affichage s'arrête à chaque ouverture. Un logiciel qui s'affiche par-dessus les autres (RivaTuner, MSI Afterburner…) en est souvent la cause : fermez-le, ou redémarrez le PC, puis rouvrez l'app. Sinon, réinstallez Microsoft Edge WebView2.",
+            "The display stops every time it opens. Software that draws over other apps (RivaTuner, MSI Afterburner…) is often the cause: close it, or restart the PC, then open the app again. Otherwise, reinstall Microsoft Edge WebView2.",
+            "La pantalla se detiene cada vez que se abre. La causa suele ser un programa que se muestra encima de los demás (RivaTuner, MSI Afterburner…): ciérralo, o reinicia el PC, y vuelve a abrir la app. Si no, reinstala Microsoft Edge WebView2.",
+            "Die Anzeige stoppt bei jedem Öffnen. Oft liegt es an einem Programm, das andere überlagert (RivaTuner, MSI Afterburner…): Schließen Sie es oder starten Sie den PC neu und öffnen Sie die App wieder. Andernfalls installieren Sie Microsoft Edge WebView2 neu.",
+            "A tela para toda vez que é aberta. A causa costuma ser um programa que aparece por cima dos outros (RivaTuner, MSI Afterburner…): feche-o, ou reinicie o PC, e abra o app de novo. Se não resolver, reinstale o Microsoft Edge WebView2.",
+        ]))
+        .show();
+    quit(app);
+}
+
 fn main() {
     let _ = stop_children_with_app();
+    MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+    // WebView2 garde parfois plusieurs minutes en mémoire les réglages et la file : un arrêt brutal les
+    // perdrait. Avec cette option, ils sont sur le disque en une seconde. Lue par toutes les fenêtres.
+    let args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args + " --enable-aggressive-domstorage-flushing");
     tauri::Builder::default()
         // Une seule app à la fois : relancer remet la fenêtre ouverte au premier plan.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(w) = app.get_webview_window("main") {
+            if let Some(w) = main_window(app) {
                 let _ = w.unminimize();
                 let _ = w.set_focus();
             }
         }))
-        .setup(|_| {
+        .setup(|app| {
+            if let Err(e) = open_window(app.handle(), app.config().app.windows[0].clone()) {
+                if tauri::webview_version().is_err() {
+                    return Err(e.into()); // WebView2 n'est pas installé : Tauri vient de l'afficher
+                }
+                replace_window(app.handle(), 0);
+            }
             session::clean_leftovers();
             let _ = std::fs::remove_dir_all(temp_root());
             let _ = std::fs::remove_dir_all(data_dir().join("update"));
@@ -1980,7 +2202,7 @@ fn main() {
             read_clipboard
         ])
         .on_window_event(|w, e| {
-            if w.label() != "main" {
+            if w.label() != window_label(WINDOW.load(Ordering::Relaxed)) {
                 return;
             }
             match e {
@@ -2023,6 +2245,19 @@ mod tests {
     fn lines_survive_bad_encoding() {
         let v: Vec<String> = lines(&b"FILE|\xc9t\xe9.mp4\r\nsuite\n"[..]).collect();
         assert_eq!(v, ["FILE|\u{fffd}t\u{fffd}.mp4", "suite"]);
+    }
+
+    #[test]
+    fn the_window_opens_dark_and_can_talk_to_the_app() {
+        let json = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let window = &json(include_str!("../tauri.conf.json"))["app"]["windows"][0];
+        // Le fond de la page, sinon un éclair blanc à l'ouverture et des bandes blanches en agrandissant.
+        let background = format!("--bg: {};", window["backgroundColor"].as_str().unwrap());
+        assert!(include_str!("../ui/style.css").contains(&background));
+        assert_eq!(window["theme"], "Dark");
+        // Le nom qui a les permissions, sinon la page ne reçoit plus rien de l'app.
+        assert_eq!(json(include_str!("../capabilities/default.json"))["windows"][0], "main-*");
+        assert_eq!(window_label(2), "main-2");
     }
 
     #[test]
