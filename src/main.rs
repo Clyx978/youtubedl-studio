@@ -141,6 +141,8 @@ fn common_args() -> Vec<String> {
     // La configuration personnelle de yt-dlp pourrait changer le résultat ; et sans
     // `--encoding`, yt-dlp.exe écrit les accents dans l'encodage de Windows.
     let mut a: Vec<String> = vec!["--ignore-config".into(), "--encoding".into(), "utf-8".into()];
+    // Seulement celui choisi ici : yt-dlp chercherait aussi un Deno, même dans le dossier courant.
+    a.push("--no-js-runtimes".into());
     if let Some((kind, path)) = js_runtime() {
         a.push("--js-runtimes".into());
         a.push(format!("{kind}:{}", path.display()));
@@ -158,6 +160,9 @@ fn common_args() -> Vec<String> {
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = Command::new(program);
     c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    // Greffons de yt-dlp, programmes du dossier courant : d'autres que l'utilisateur peuvent
+    // en poser là où ils sont cherchés (racine d'un disque, dossier partagé).
+    c.env("YTDLP_NO_PLUGINS", "1").env("NoDefaultCurrentDirectoryInExePath", "1");
     #[cfg(windows)]
     c.creation_flags(CREATE_NO_WINDOW);
     c
@@ -349,11 +354,14 @@ fn http_get(url: &str) -> Result<ureq::Response, String> {
         .map_err(|e| format!("Téléchargement impossible ({url}) : {e}"))
 }
 
+/// Bien plus que le plus gros outil : un téléchargement sans fin ne doit pas remplir le disque.
+const MAX_SIZE: u64 = 1 << 30;
+
 /// Télécharge `url` dans `dest` en signalant la progression.
 fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<(), String> {
     let resp = http_get(url)?;
     let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
-    let mut reader = resp.into_reader();
+    let mut reader = resp.into_reader().take(MAX_SIZE);
     let tmp = dest.with_extension("part");
     let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 256 * 1024];
@@ -375,11 +383,9 @@ fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<
         }
     }
     drop(file);
-    if let Some(t) = total {
-        if done != t {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("Téléchargement incomplet, réessayez.".into());
-        }
+    if total.is_some_and(|t| done != t) || done == MAX_SIZE {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("Téléchargement incomplet, réessayez.".into());
     }
     replace_file(&tmp, dest).map_err(|e| e.to_string())
 }
@@ -415,13 +421,15 @@ fn extract(zip_path: &Path, wanted: &[&str], out_dir: &Path) -> Result<(), Strin
     let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("Archive invalide : {e}"))?;
     let mut found = 0;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().rsplit('/').next().unwrap_or("").to_string();
         if wanted.contains(&name.as_str()) {
             let target = out_dir.join(&name);
             let tmp = target.with_extension("new");
             let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            if std::io::copy(&mut entry.take(MAX_SIZE), &mut out).map_err(|e| e.to_string())? == MAX_SIZE {
+                return Err(format!("Archive invalide : {name}"));
+            }
             drop(out);
             replace_file(&tmp, &target).map_err(|e| e.to_string())?;
             found += 1;
@@ -695,7 +703,9 @@ fn update_found_ytdlp() -> Result<String, String> {
             .map(|p| p.join("python.exe"))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("python"));
+        // Python prendrait un « pip.py » du dossier courant, celui d'où l'app a été ouverte.
         let out = command(py)
+            .current_dir(data_dir())
             .args(["-m", "pip", "install", "-U", "yt-dlp[default]"])
             .output()
             .map_err(|e| e.to_string())?;
@@ -1111,7 +1121,22 @@ fn placed_file(line: &str) -> PathBuf {
     line.rsplit_once('|').map(|(_, f)| f.into()).unwrap_or_default()
 }
 
-fn build_args(j: &JobRequest) -> Vec<String> {
+fn placed_line(video: &Value, file: &Path) -> Option<String> {
+    // Sur un site inconnu de yt-dlp, un même numéro sert parfois à toutes les vidéos de la page.
+    let site = s(video, "extractor_key").filter(|x| x != "Generic")?;
+    // Un numéro sur deux lignes en ajouterait une fausse.
+    let number = s(video, "id").filter(|x| !x.contains(char::is_control))?;
+    Some(format!("{} {number}|{}", site.to_lowercase(), file.display()))
+}
+
+/// Début des lignes demandées à yt-dlp, impossible à deviner : un site choisit des textes que
+/// yt-dlp affiche aussi (numéro de la vidéo, erreur…), et pourrait sinon imiter ces lignes.
+fn marker() -> String {
+    use std::hash::BuildHasher;
+    format!("{:016x}", std::collections::hash_map::RandomState::new().hash_one(0))
+}
+
+fn build_args(j: &JobRequest, mark: &str) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
 
@@ -1125,18 +1150,18 @@ fn build_args(j: &JobRequest) -> Vec<String> {
     push(&["--retry-sleep", "http:exp=1:20", "--retry-sleep", "fragment:exp=1:20"]);
     push(&["--extractor-retries", "4", "--retry-sleep", "extractor:3"]);
     // Un direct ne finit pas : il occuperait la file sans jamais donner de vidéo.
-    push(&["--match-filters", "!is_live", "--print", "pre_process:LIVE|%(is_live)s"]);
+    push(&["--match-filters", "!is_live", "--print", &format!("pre_process:{mark}LIVE|%(is_live)s")]);
     push(&[
         "--progress-template",
-        "download:PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s|%(progress.filename)s",
+        &format!("download:{mark}PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s|%(progress.filename)s"),
         "--progress-template",
-        "postprocess:PP|%(progress.status)s|%(progress.postprocessor)s",
+        &format!("postprocess:{mark}PP|%(progress.status)s|%(progress.postprocessor)s"),
         "--print",
-        "after_move:LIST|%(n_entries|0)s|%(playlist_webpage_url,playlist_id|)s",
+        &format!("after_move:{mark}LIST|%(n_entries|0)s|%(playlist_webpage_url,playlist_id|)s"),
         "--print",
-        "after_move:FILE|%(extractor_key)s %(id)s|%(filepath)s",
+        &format!("after_move:{mark}FILE|%(.{{extractor_key,id,filepath}})j"),
         "--print",
-        "after_move:RES|%(width)s|%(height)s|%(fps)s",
+        &format!("after_move:{mark}RES|%(width)s|%(height)s|%(fps)s"),
     ]);
     // Un demi-emoji ferait échouer la fusion, qui ne retrouverait pas le fichier (voir `read_json`).
     push(&["--replace-in-metadata", "title,uploader", r"[\ud800-\udfff]", ""]);
@@ -1205,7 +1230,7 @@ fn build_args(j: &JobRequest) -> Vec<String> {
             push(&["--write-subs", "--write-auto-subs", "--sub-langs", langs, "--embed-subs"]);
             // Pas de fichiers .vtt à côté de la vidéo.
             push(&["--compat-options", "no-keep-subs"]);
-            push(&["--print", "after_move:SUBS|%(requested_subtitles)j"]);
+            push(&["--print", &format!("after_move:{mark}SUBS|%(requested_subtitles)j")]);
         }
     }
 
@@ -1357,6 +1382,24 @@ fn recover_name(file: &Path) {
     }
 }
 
+/// Le fichier annoncé par yt-dlp : « dossier/nom » dans le dossier de travail (voir `-o`). Seuls ces deux
+/// noms comptent, pour ne jamais prendre un fichier d'ailleurs, ni même contacter un PC du réseau.
+fn work_file(work: &Path, announced: &str) -> Option<PathBuf> {
+    use std::path::Component::Normal;
+    let mut names = Path::new(announced).components().rev().map_while(|c| match c {
+        Normal(n) if !n.to_string_lossy().contains(':') => Some(n),
+        _ => None,
+    });
+    let (name, dir) = (names.next()?, names.next()?);
+    let dir = work.join(dir);
+    let file = dir.join(name);
+    // Un vrai dossier et un vrai fichier : un lien mènerait ailleurs.
+    std::fs::symlink_metadata(&dir).ok().filter(|m| m.is_dir())?;
+    recover_name(&file);
+    std::fs::symlink_metadata(&file).ok().filter(|m| m.is_file())?;
+    Some(file)
+}
+
 /// Range un fichier terminé dans `dir` sous un nom libre : « Titre.mp4 », sinon
 /// « Titre (2).mp4 »… N'écrase jamais rien.
 fn place(src: &Path, dir: &Path, stem: &str) -> Result<PathBuf, String> {
@@ -1470,10 +1513,11 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
     let audio = (job.mode == "audio" && job.audio_format != "best").then(|| job.audio_format.clone());
     // « Original » d'une vidéo muette : yt-dlp laisse la vidéo telle quelle.
     let original = job.mode == "audio" && job.audio_format == "best";
-    let args = [session.args.clone(), build_args(&job)].concat();
+    let mark = marker();
+    let args = [session.args.clone(), build_args(&job, &mark)].concat();
     let mut parallel = args.iter().any(|a| a == "-N");
     job.fragments = 1; // relancé, un morceau à la fois : la reprise est alors exacte
-    let one_by_one = [session.args.clone(), build_args(&job)].concat();
+    let one_by_one = [session.args.clone(), build_args(&job, &mark)].concat();
     let (map2, id2, folder) = (map.clone(), id.clone(), work.path.clone());
     let launch = move |args: &[String]| -> Result<(TempDir, Child, mpsc::Receiver<String>), String> {
         let temp = TempDir::new();
@@ -1527,11 +1571,11 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
         // yt-dlp annonce un fichier même si la fusion ou la conversion a échoué.
         let folder = work.path.clone();
         let found = |file: &str| {
-            let file = folder.join(file);
-            recover_name(&file);
+            let file = work_file(&folder, file)?;
             let is = |kinds: &[&str]| file.extension().is_some_and(|e| kinds.iter().any(|k| e.eq_ignore_ascii_case(k)));
             let converted = audio.as_ref().is_none_or(|a| is(&[a])) && !(original && is(&["mp4", "webm", "mkv", "mov"]));
-            (file.is_file() && converted).then_some(file)
+            // Un raccourci ouvrirait ce que le site a choisi. yt-dlp ne les refuse que depuis juin 2026.
+            (converted && !is(&["url", "desktop", "webloc"])).then_some(file)
         };
         let mut running = Some(first);
         let mut retried = false;
@@ -1557,7 +1601,9 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                     }
                     Err(_) => break,
                 };
-                if let Some(rest) = line.strip_prefix("PROG|") {
+                // Sans ce début, c'est un message de yt-dlp : il peut contenir n'importe quel texte du site.
+                let said = line.strip_prefix(mark.as_str()).unwrap_or_default();
+                if let Some(rest) = said.strip_prefix("PROG|") {
                     let f: Vec<&str> = rest.split('|').collect();
                     // Format « NA » : un sous-titre, pas la vidéo ni l'audio.
                     if f.len() < 8 || f[6] == "NA" {
@@ -1595,7 +1641,7 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                         last_emit = std::time::Instant::now();
                         emit(&p);
                     }
-                } else if let Some(rest) = line.strip_prefix("PP|") {
+                } else if let Some(rest) = said.strip_prefix("PP|") {
                     if let Some(("started", pp)) = rest.split_once('|').filter(|(_, pp)| !BEFORE.contains(pp)) {
                         flowing = false;
                         p.status = "processing".into();
@@ -1604,33 +1650,33 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
                         p.eta = None;
                         emit(&p);
                     }
-                } else if let Some((video, file)) = line.strip_prefix("FILE|").and_then(|r| r.rsplit_once('|')) {
-                    files.push(file.to_string());
+                } else if let Some(video) = said.strip_prefix("FILE|").and_then(|r| read_json(r.as_bytes()).ok()) {
+                    let file = s(&video, "filepath").unwrap_or_default();
+                    files.push(file.clone());
                     // Une autre vidéo peut suivre, au même format : la compter aussi.
                     last_format.clear();
                     p.stream = p.stream.max(2);
                     // Rangée tout de suite : annuler une playlist, ou fermer l'app, ne doit pas effacer ses vidéos
                     // finies. À la fin seulement : un extrait, qui reste à couper, et un échec, à expliquer.
-                    let ready = found(file).filter(|_| section.is_none());
+                    let ready = found(&file).filter(|_| section.is_none());
                     if let Some(Ok(f)) = ready.map(|f| place(&f, &target, &f.file_stem().unwrap_or_default().to_string_lossy())) {
-                        // Sur un site inconnu de yt-dlp, un même numéro sert parfois à toutes les vidéos de la page.
-                        if let Some((site, number)) = video.split_once(' ').filter(|(site, _)| *site != "Generic") {
-                            placed.push(format!("{} {number}|{}", site.to_lowercase(), f.display()));
+                        if let Some(line) = placed_line(&video, &f) {
+                            placed.push(line);
                             if lists.values().sum::<usize>() > 1 {
                                 emit(&Progress { placed: Some(placed.join("\n")), ..p.clone() });
                             }
                         }
-                        done.insert(file.into(), f);
+                        done.insert(file, f);
                     }
-                } else if let Some((n, list)) = line.strip_prefix("LIST|").and_then(|r| r.split_once('|')) {
+                } else if let Some((n, list)) = said.strip_prefix("LIST|").and_then(|r| r.split_once('|')) {
                     lists.insert(list.to_string(), n.parse().unwrap_or(0));
-                } else if let Some(subs) = line.strip_prefix("SUBS|") {
+                } else if let Some(subs) = said.strip_prefix("SUBS|") {
                     no_subs = no_subs.or(missing_subs(subs));
-                } else if let Some(live) = line.strip_prefix("LIVE|") {
+                } else if let Some(live) = said.strip_prefix("LIVE|") {
                     if live == "True" {
                         errors.push(format!("ERROR: {LIVE}"));
                     }
-                } else if let Some(rest) = line.strip_prefix("RES|") {
+                } else if let Some(rest) = said.strip_prefix("RES|") {
                     let v: Vec<Option<f64>> = rest.split('|').map(num).collect();
                     if let [w, Some(h), fps] = v[..] {
                         let r = resolution(w.unwrap_or(h), h);
@@ -1864,8 +1910,22 @@ async fn pick_folder(start: Option<String>) -> Option<String> {
     d.pick_folder().await.map(|f| f.path().to_string_lossy().into_owned())
 }
 
+/// Ce que « Ouvrir » peut lancer. Un site choisit l'extension de son fichier : une liste de lecture,
+/// une page ou un raccourci mènerait ailleurs.
+const MEDIA: [&str; 49] = [
+    "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "f4v", "wmv", "asf", "mpg", "mpeg", "m2v", "ts", "mts", "m2ts", "vob", "ogv", "ogm", "3gp", "3g2", "divx", "mxf", "rm",
+    "mp3", "m4a", "m4b", "m4r", "mka", "aac", "opus", "ogg", "oga", "spx", "flac", "wav", "wma", "weba", "aif", "aiff", "ape", "ac3", "dts",
+    "jpg", "jpeg", "png", "webp", "gif", "avif",
+];
+
+fn can_open(path: &Path) -> bool {
+    path.is_dir() || path.extension().is_some_and(|e| MEDIA.iter().any(|m| e.eq_ignore_ascii_case(m)))
+}
+
 #[tauri::command(async)] // un disque réseau absent peut faire attendre
 fn open_path(path: String, select: bool) -> Result<(), String> {
+    // Les autres sont seulement montrés dans leur dossier.
+    let select = select || !can_open(Path::new(&path));
     explore(&path, select).map(|_| ())
 }
 
@@ -1986,7 +2046,8 @@ fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
 fn open_window(app: &AppHandle, mut config: WindowConfig) -> tauri::Result<()> {
     let number = WINDOW.load(Ordering::Relaxed) + 1;
     config.label = window_label(number);
-    let mut window = WebviewWindowBuilder::from_config(app, &config)?;
+    // Rien d'autre que l'interface : un lien ou un fichier déposé ne doit jamais prendre sa place.
+    let mut window = WebviewWindowBuilder::from_config(app, &config)?.on_navigation(|url| url.host_str() == Some("tauri.localhost"));
     if number > 1 {
         // La page d'avant n'a pas vu finir ces téléchargements.
         let done = serde_json::json!(*app.state::<Downloads>().done.lock().unwrap());
@@ -2258,6 +2319,12 @@ mod tests {
         // Le nom qui a les permissions, sinon la page ne reçoit plus rien de l'app.
         assert_eq!(json(include_str!("../capabilities/default.json"))["windows"][0], "main-*");
         assert_eq!(window_label(2), "main-2");
+        // Sans ces adresses, la page ne joint plus l'app et n'affiche plus de miniatures.
+        let config = json(include_str!("../tauri.conf.json"));
+        let csp = config["app"]["security"]["csp"].as_str().unwrap();
+        for part in ["default-src 'self'", "connect-src ipc: http://ipc.localhost", "img-src 'self' http: https:", "style-src 'self' 'unsafe-inline'"] {
+            assert!(csp.split("; ").any(|x| x == part), "{part}");
+        }
     }
 
     #[test]
@@ -2379,7 +2446,7 @@ mod tests {
 
     #[test]
     fn a_speed_limit_is_not_multiplied() {
-        let has = |more: Value| build_args(&job(more)).contains(&"-N".to_string());
+        let has = |more: Value| build_args(&job(more), "").contains(&"-N".to_string());
         assert!(has(serde_json::json!({})) && !has(serde_json::json!({"rateLimit": "2M"})));
     }
 
@@ -2506,8 +2573,73 @@ mod tests {
     fn a_stopped_playlist_skips_what_it_has() {
         assert_eq!(placed_file(r"site a|b|C:\V\Titre.mp4"), Path::new(r"C:\V\Titre.mp4"));
         assert!(!placed_file("illisible").is_file());
-        let skips = |more: Value| build_args(&job(more)).contains(&ARCHIVE.to_string());
+        let skips = |more: Value| build_args(&job(more), "").contains(&ARCHIVE.to_string());
         assert!(!skips(serde_json::json!({})) && skips(serde_json::json!({"placed": "youtube a\n"})));
+    }
+
+    #[test]
+    fn a_placed_video_takes_one_line() {
+        let line = |site: &str, id: &str| placed_line(&serde_json::json!({"extractor_key": site, "id": id}), Path::new(r"C:\V\Titre.mp4"));
+        assert_eq!(line("Youtube", "a b|c").as_deref(), Some(r"youtube a b|c|C:\V\Titre.mp4"));
+        assert_eq!((line("Generic", "a"), line("Site", ""), line("Site", "a\nsite b|C:\\autre")), (None, None, None));
+    }
+
+    #[test]
+    fn a_site_cannot_imitate_our_lines() {
+        assert!(marker().len() == 16 && marker() != marker());
+        let a = build_args(&job(serde_json::json!({"subtitles": true})), "MARQUE");
+        let asked: Vec<_> = a.windows(2).filter(|w| w[0] == "--print" || w[0] == "--progress-template").map(|w| w[1].split_once(':').unwrap().1).collect();
+        assert!(asked.len() == 7 && asked.iter().all(|x| x.starts_with("MARQUE")), "{asked:?}");
+    }
+
+    #[test]
+    fn only_files_of_the_work_folder_are_taken() {
+        let dir = std::env::temp_dir().join(format!("ydl-inside-{}", std::process::id()));
+        let (work, other) = (dir.join(".ydl-a"), dir.join("autre"));
+        let (video, secret) = (work.join("00001-mp4").join("Été 🎉 a | b.mp4".replace('|', "｜")), other.join("secret.mp4"));
+        std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let hidden = text(&video) + ":flux";
+        for f in [&text(&video), &text(&secret), &text(&work.join("placed")), &hidden] {
+            std::fs::write(f, "x").unwrap();
+        }
+        // yt-dlp donne un chemin complet, pas toujours écrit comme celui de l'app.
+        for f in [text(&video), text(&video).replace('\\', "/"), text(video.strip_prefix(&work).unwrap())] {
+            assert_eq!(work_file(&work, &f).as_ref(), Some(&video), "{f}");
+        }
+        assert!(command("cmd").args(["/c", "mklink", "/J"]).arg(work.join("00002-mp4")).arg(&other).stdout(Stdio::null()).status().unwrap().success());
+        assert!(work.join("00002-mp4").join("secret.mp4").is_file());
+        for f in [
+            &text(&secret), &hidden, &text(&work), &text(&work.join("placed")), &text(video.parent().unwrap()), "",
+            r"..\autre\secret.mp4", r"00001-mp4\..\..\autre\secret.mp4", r"00001-mp4\..", r"00002-mp4\secret.mp4",
+            r"C:secret.mp4", r"\\?\C:\secret.mp4", r"\\.\pipe\secret.mp4", r"\\127.0.0.1\partage\secret.mp4",
+        ] {
+            assert_eq!(work_file(&work, f), None, "{f}");
+        }
+        assert!(secret.is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_only_launches_media() {
+        let opens = |f: &str| can_open(Path::new(f));
+        // Tout ce que l'app produit, puis ce qu'un site peut nommer.
+        for f in ["a.mp4", "a.MKV", "a.webm", "a.mp3", "a.m4a", "a.opus", "a.flac", "a.wav", "a.url.gif"] {
+            assert!(opens(f), "{f}");
+        }
+        for f in ["a.url", "a.mp4.lnk", "a.exe", "a.asx", "a.m3u", "a.m3u8", "a.svg", "a.mhtml", "a.html", "mp4", "a.mp4:b.url", ""] {
+            assert!(!opens(f), "{f}");
+        }
+        assert!(can_open(&std::env::temp_dir()));
+    }
+
+    #[test]
+    fn tools_ignore_what_others_left_on_the_disk() {
+        let c = command("yt-dlp");
+        for name in ["YTDLP_NO_PLUGINS", "NoDefaultCurrentDirectoryInExePath"] {
+            assert!(c.get_envs().any(|(k, v)| k == name && v.is_some_and(|v| v == "1")), "{name}");
+        }
     }
 
     #[test]

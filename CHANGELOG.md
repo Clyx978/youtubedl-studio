@@ -1,5 +1,15 @@
 # Historique des versions
 
+## 1.8.3 — 26 décembre 2026
+
+Sécurité : mise à jour conseillée à tous.
+
+- Un site malveillant ne peut plus faire déplacer par l'app un fichier qui n'est pas un téléchargement.
+- yt-dlp n'exécute plus de module ou de programme déposé par quelqu'un d'autre à la racine d'un disque ou dans un dossier partagé. Les greffons yt-dlp installés à la main ne sont donc plus utilisés par l'app.
+- « Ouvrir » ne lance que des vidéos, des sons, des images et des dossiers. Tout autre fichier est seulement montré dans son dossier.
+- La fenêtre de l'app ne peut plus afficher autre chose que son interface.
+- Les outils et les mises à jour téléchargés ont une taille maximale.
+
 ## 1.8.2 — 24 décembre 2026
 
 Ouverture sans page blanche, app plus réactive.
