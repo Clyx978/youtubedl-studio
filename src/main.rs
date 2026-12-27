@@ -182,8 +182,64 @@ fn ytdlp(temp: &TempDir) -> Command {
 fn in_temp(mut c: Command, temp: &TempDir) -> Command {
     if temp.0.is_dir() {
         c.env("TEMP", &temp.0).env("TMP", &temp.0);
+        let dir = temp.0.clone();
+        std::thread::spawn(move || skip_wmi(&dir));
     }
     c
+}
+
+/// Au démarrage, yt-dlp.exe demande la version de Windows au service WMI et l'attend : si ce service
+/// est figé, il ne va jamais plus loin. Sans ce module, Python s'en passe. yt-dlp.exe le décompresse
+/// dans `dir` avant de s'en servir : l'effacer à temps suffit. Trop tard, il est utilisé comme avant.
+fn skip_wmi(dir: &Path) {
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs() < 30 {
+        let Ok(found) = std::fs::read_dir(dir) else { return }; // yt-dlp a fini
+        for d in found.flatten().filter(|d| d.file_name().to_string_lossy().starts_with("_MEI")) {
+            // Refusé tant qu'il est en cours d'écriture.
+            if std::fs::remove_file(d.path().join("_wmi.pyd")).is_ok() {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Lance un programme et rend ce qu'il a écrit. Resté muet `start` depuis son lancement, ou `silence`
+/// ensuite, il est arrêté avec tout ce qu'il a lancé : `Err(true)` s'il n'avait encore rien écrit.
+fn watched(mut c: Command, start: std::time::Duration, silence: std::time::Duration) -> std::io::Result<Result<std::process::Output, bool>> {
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let group = group_with(&child).ok();
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+    let read = |mut from: Box<dyn Read + Send>, error: bool| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut b = [0; 65536];
+            while let Ok(n @ 1..) = from.read(&mut b) {
+                if tx.send((error, b[..n].to_vec())).is_err() {
+                    break;
+                }
+            }
+        });
+    };
+    read(Box::new(child.stdout.take().unwrap()), false);
+    read(Box::new(child.stderr.take().unwrap()), true);
+    drop(tx);
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    loop {
+        let mute = stdout.is_empty() && stderr.is_empty();
+        match rx.recv_timeout(if mute { start } else { silence }) {
+            Ok((error, b)) => if error { &mut stderr } else { &mut stdout }.extend(b),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                drop(group);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(Err(mute));
+            }
+        }
+    }
+    Ok(Ok(std::process::Output { status: child.wait()?, stdout, stderr }))
 }
 
 /// Dossier temporaire d'un yt-dlp. yt-dlp.exe s'y décompresse (30 Mo) et ne
@@ -928,6 +984,9 @@ const LIVE: &str = "Ce direct est en cours : il pourra être téléchargé une f
 /// Début du message affiché quand yt-dlp.exe lui-même a planté.
 const CRASH: &str = "[PYI-";
 
+const FROZEN: &str = "yt-dlp démarre mais reste figé, avant même de contacter le site. Redémarrez l'ordinateur, puis réessayez. Si cela continue, autorisez YoutubeDL Studio dans votre antivirus.";
+const SILENT: &str = "Le site ne répond plus depuis deux minutes. Vérifiez votre connexion et coupez votre VPN si vous en avez un, puis réessayez.";
+
 /// La raison d'un échec : la dernière erreur de yt-dlp, la plus utile, sinon la
 /// dernière ligne. Celle d'un plantage n'explique rien : la précédente, oui.
 fn reason(errors: &[String]) -> Option<String> {
@@ -1065,14 +1124,22 @@ async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>, f
         let run = || {
             let temp = TempDir::new();
             let mut c = ytdlp(&temp);
-            c.args(["-J", "--flat-playlist", "--no-warnings"]).args(&session.args);
+            // `--no-quiet` : une ligne à chaque étape, signe qu'il avance.
+            c.args(["-J", "--no-quiet", "--flat-playlist", "--no-warnings"]).args(&session.args);
             // Une grande chaîne demande près d'une minute : l'interface propose la suite.
             if let Some(n) = first {
                 c.args(["-I", &format!(":{n}")]);
             }
             c.arg("--").arg(url.trim());
-            c.output().map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))
+            let secs = std::time::Duration::from_secs;
+            watched(c, secs(45), secs(120)).map_err(|e| format!("Impossible de lancer yt-dlp : {e}"))
         };
+        // Figé dès le départ : un antivirus a pu le retenir le temps de l'examiner.
+        let run = || match run()? {
+            Err(true) => run(),
+            other => Ok(other),
+        };
+        let run = || run()?.map_err(|start| if start { FROZEN } else { SILENT }.to_string());
         let mut out = run()?;
         // yt-dlp.exe plante parfois au démarrage, sans rapport avec le lien.
         if !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(CRASH) {
@@ -1082,7 +1149,9 @@ async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>, f
             let err: Vec<String> = String::from_utf8_lossy(&out.stderr).lines().map(str::to_string).collect();
             return Err(reason(&err).unwrap_or_else(|| "Erreur inconnue".into()));
         }
-        let v = read_json(&out.stdout).map_err(|e| format!("Réponse illisible : {e}"))?;
+        // Le résultat est la dernière ligne, après celles des étapes.
+        let json = out.stdout.trim_ascii_end().rsplit(|b| *b == b'\n').next().unwrap_or_default();
+        let v = read_json(json).map_err(|e| format!("Réponse illisible : {e}"))?;
         if v.get("is_live").and_then(Value::as_bool) == Some(true) {
             return Err(LIVE.into());
         }
@@ -2489,6 +2558,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stops_a_silent_program() {
+        let ms = std::time::Duration::from_millis;
+        let run = |script: &str, start, silence| {
+            let mut c = command("cmd");
+            c.raw_arg(format!("/d /c \"{script}\""));
+            watched(c, ms(start), ms(silence)).unwrap()
+        };
+        let begun = std::time::Instant::now();
+        assert!(run("ping -n 30 127.0.0.1 >nul", 700, 20000).is_err_and(|start| start));
+        assert!(run("echo a& ping -n 30 127.0.0.1 >nul", 20000, 700).is_err_and(|start| !start));
+        assert!(begun.elapsed().as_secs() < 15);
+        let out = run("echo a& echo b>&2& exit 3", 20000, 20000).unwrap();
+        assert_eq!((out.status.code(), out.stdout.as_slice(), out.stderr.as_slice()), (Some(3), &b"a\r\n"[..], &b"b\r\n"[..]));
+    }
+
+    #[test]
+    fn removes_only_the_wmi_module() {
+        let temp = TempDir::new();
+        let dir = temp.0.join("_MEI1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("_wmi.pyd"), "").unwrap();
+        std::fs::write(dir.join("_ssl.pyd"), "").unwrap();
+        skip_wmi(&temp.0);
+        assert!(!dir.join("_wmi.pyd").exists() && dir.join("_ssl.pyd").exists());
+        skip_wmi(&temp.0.join("absent")); // rend la main aussitôt
+    }
 
     #[test]
     fn lines_survive_bad_encoding() {

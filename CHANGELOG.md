@@ -1,5 +1,10 @@
 # Historique des versions
 
+## 1.8.5 — 27 décembre 2026
+
+- L'analyse d'un lien pouvait tourner sans fin : au démarrage, yt-dlp attend un service de Windows (WMI) qui peut ne pas répondre. Il s'en passe maintenant.
+- L'analyse ne peut plus rester bloquée sans rien dire : si yt-dlp se fige ou si le site ne répond plus, l'app l'arrête et explique quoi faire.
+
 ## 1.8.4 — 26 décembre 2026
 
 Sécurité : nouvelle vérification complète, mise à jour conseillée.
