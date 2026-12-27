@@ -3,7 +3,7 @@
 // Une simple copie des flux ne peut couper que sur une image clé (écart de
 // plusieurs secondes) et la miniature intégrée décale le début de l'image. On
 // réencode donc la vidéo, puis on remet la miniature dans un second passage.
-use crate::{command, ffmpeg_path, find_tool, lines};
+use crate::{command, ffmpeg_path, find_tool, guard, lines};
 use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -74,6 +74,7 @@ struct Media {
 
 fn probe(src: &Path) -> Result<Media, String> {
     let out = command(find_tool("ffprobe").unwrap_or_else(|| "ffprobe".into()))
+        .args(guard::limit(src.as_os_str(), false))
         .args(["-v", "error", "-show_streams", "-show_format", "-of", "json"])
         .arg(src)
         .output()
@@ -106,7 +107,7 @@ fn probe(src: &Path) -> Result<Media, String> {
 fn ffmpeg(args: &[String], on: &mut dyn FnMut(Option<u32>, f64)) -> Result<(), String> {
     let mut child = command(ffmpeg_path())
         .args(["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"])
-        .args(args)
+        .args(guard::limited("ffmpeg", args))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -303,6 +304,30 @@ mod tests {
         assert!(Section::parse("x", "").is_err());
         assert_eq!(Section::parse("0:30", "2:15").unwrap().unwrap().label(135.0), "[0m30-2m15]");
         assert_eq!(Section::parse("", "1:00:05").unwrap().unwrap().label(3605.0), "[0m00-1h00m05]");
+    }
+
+    /// Un site peut servir sous le nom d'une vidéo une liste qui en désigne d'autres.
+    #[test]
+    fn a_disguised_playlist_opens_nothing() {
+        let dir = std::env::temp_dir().join(format!("ydl-trim-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("autre.mp4").to_string_lossy().replace('\\', "/");
+        let o = command("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=d=9", &other]).output().unwrap();
+        assert!(o.status.success() && probe(Path::new(&other)).unwrap().duration > 8.0);
+        let dash = format!(
+            "<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\" type=\"static\" \
+             mediaPresentationDuration=\"PT9S\"><Period><AdaptationSet mimeType=\"audio/mp4\"><Representation id=\"1\" bandwidth=\"9\"><BaseURL>{other}</BaseURL>\
+             </Representation></AdaptationSet></Period></MPD>"
+        );
+        let hls = format!("#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:9,\n{other}\n#EXT-X-ENDLIST\n");
+        for (name, text) in [("a.mp4", dash), ("a.m3u8", hls), ("b.mp4", "ffconcat version 1.0\nfile autre.mp4\n".into())] {
+            let src = dir.join(name);
+            std::fs::write(&src, text).unwrap();
+            assert_eq!(probe(&src).map_or(0.0, |m| m.duration), 0.0, "{name}");
+            let args = ["-i", &src.to_string_lossy(), "-c", "copy", &dir.join("sortie.mkv").to_string_lossy()].map(String::from);
+            assert!(ffmpeg(&args, &mut |_, _| {}).unwrap_err().contains("not on whitelist"), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

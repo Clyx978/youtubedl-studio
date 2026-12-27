@@ -1,6 +1,7 @@
 // YoutubeDL Studio — interface graphique locale pour yt-dlp.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod guard;
 mod session;
 mod trim;
 
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -61,7 +63,8 @@ fn exe_dir() -> Option<PathBuf> {
 fn which(name: &str) -> Option<PathBuf> {
     let exts = ["", ".exe", ".cmd", ".bat"];
     let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    // Une entrée vide ou relative désignerait le dossier courant, quel qu'il soit.
+    for dir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
         for ext in exts {
             let p = dir.join(format!("{name}{ext}"));
             if p.is_file() {
@@ -150,10 +153,10 @@ fn common_args() -> Vec<String> {
     // Un yt-dlp installé par pip peut ne pas avoir ce module, sans lequel YouTube ne
     // donne que peu de formats. yt-dlp.exe l'a déjà et ne télécharge rien.
     a.extend(["--remote-components".into(), "ejs:github".into()]);
-    if let Some(dir) = find_tool("ffmpeg").and_then(|p| p.parent().map(Path::to_path_buf)) {
-        a.push("--ffmpeg-location".into());
-        a.push(dir.to_string_lossy().into_owned());
-    }
+    // Jamais le vrai ffmpeg (voir guard.rs) : si la garde manque, yt-dlp se passe de lui.
+    let _ = guard::prepare(&guard::dir());
+    a.push("--ffmpeg-location".into());
+    a.push(guard::dir().to_string_lossy().into_owned());
     a
 }
 
@@ -171,6 +174,8 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 fn ytdlp(temp: &TempDir) -> Command {
     let mut c = command(ytdlp_path());
     c.args(common_args());
+    let ffmpeg = find_tool("ffmpeg").and_then(|p| p.parent().map(Path::to_path_buf));
+    c.env(guard::REAL, ffmpeg.unwrap_or_default());
     in_temp(c, temp)
 }
 
@@ -304,6 +309,14 @@ const URL_DENO: &str = "https://github.com/denoland/deno/releases/download/v{}/d
 const URL_FFMPEG_VERSION: &str = "https://www.gyan.dev/ffmpeg/builds/release-version";
 const URL_DENO_VERSION: &str = "https://dl.deno.land/release-latest.txt";
 
+// Sommes de contrôle publiées à côté des outils (comme le sha256 du Setup de l'app).
+const URL_YTDLP_SUMS: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+const URL_FFMPEG_SHA: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256";
+
+/// Message si un outil téléchargé ne correspond pas à sa somme : on n'installe rien.
+const VERIFY_FAILED: &str =
+    "La vérification de sécurité du fichier téléchargé a échoué. Réessayez ; si cela se répète, ne l'installez pas.";
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct SetupProgress {
@@ -357,8 +370,38 @@ fn http_get(url: &str) -> Result<ureq::Response, String> {
 /// Bien plus que le plus gros outil : un téléchargement sans fin ne doit pas remplir le disque.
 const MAX_SIZE: u64 = 1 << 30;
 
-/// Télécharge `url` dans `dest` en signalant la progression.
-fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<(), String> {
+/// Chaîne de 64 hexadécimaux : un condensé SHA-256.
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Condensé attendu d'un fichier dans un relevé « hash  nom » (ex. SHA2-256SUMS de yt-dlp).
+fn sha256_for(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        let hash = it.next().filter(|h| is_sha256(h))?;
+        let file = it.last()?.trim_start_matches('*'); // « *nom » = mode binaire
+        let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        (file == name).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Unique condensé SHA-256 d'un fichier de somme (ffmpeg : hash nu ; Deno : ligne « Hash : <hex> »).
+fn only_sha256(text: &str) -> Option<String> {
+    text.split_whitespace().find(|t| is_sha256(t)).map(str::to_ascii_lowercase)
+}
+
+/// Vérifie qu'un fichier correspond au condensé SHA-256 attendu (comme le Setup de l'app).
+fn check_sha256(path: &Path, expected: &str) -> Result<(), String> {
+    use sha2::Digest;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let sum: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if sum.eq_ignore_ascii_case(expected) { Ok(()) } else { Err(VERIFY_FAILED.into()) }
+}
+
+/// Télécharge `url` dans `dest` en signalant la progression. `verify` : condensé
+/// SHA-256 attendu ; à défaut de correspondance, rien n'est installé (fail-closed).
+fn download(app: &AppHandle, component: &str, url: &str, dest: &Path, verify: Option<&str>) -> Result<(), String> {
     let resp = http_get(url)?;
     let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
     let mut reader = resp.into_reader().take(MAX_SIZE);
@@ -386,6 +429,13 @@ fn download(app: &AppHandle, component: &str, url: &str, dest: &Path) -> Result<
     if total.is_some_and(|t| done != t) || done == MAX_SIZE {
         let _ = std::fs::remove_file(&tmp);
         return Err("Téléchargement incomplet, réessayez.".into());
+    }
+    // Avant d'installer : le fichier correspond-il à sa somme publiée ?
+    if let Some(want) = verify {
+        if let Err(e) = check_sha256(&tmp, want) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     replace_file(&tmp, dest).map_err(|e| e.to_string())
 }
@@ -451,18 +501,28 @@ fn install_one(app: &AppHandle, component: &str) -> Result<(), String> {
         );
     };
     match component {
-        "ytdlp" => download(app, component, URL_YTDLP, &dir.join("yt-dlp.exe"))?,
+        "ytdlp" => {
+            // Somme publiée dans le même release (chemin de téléchargement, pas l'API).
+            let sums = http_get(URL_YTDLP_SUMS)?.into_string().map_err(|e| e.to_string())?;
+            let want = sha256_for(&sums, "yt-dlp.exe").ok_or_else(|| VERIFY_FAILED.to_string())?;
+            download(app, component, URL_YTDLP, &dir.join("yt-dlp.exe"), Some(&want))?
+        }
         "ffmpeg" | "deno" => {
-            let (url, wanted): (String, &[&str]) = if component == "ffmpeg" {
-                (URL_FFMPEG.into(), &["ffmpeg.exe", "ffprobe.exe"])
+            let (url, wanted, sum_url): (String, &[&str], String) = if component == "ffmpeg" {
+                (URL_FFMPEG.into(), &["ffmpeg.exe", "ffprobe.exe"], URL_FFMPEG_SHA.into())
             } else {
                 // La version annoncée, et pas « latest », qui peut en être une autre.
                 let version = http_get(URL_DENO_VERSION)?.into_string().map_err(|e| e.to_string())?;
                 let [a, b, c] = numbers(&version);
-                (URL_DENO.replace("{}", &format!("{a}.{b}.{c}")), &["deno.exe"])
+                let url = URL_DENO.replace("{}", &format!("{a}.{b}.{c}"));
+                let sum_url = format!("{url}.sha256sum");
+                (url, &["deno.exe"], sum_url)
             };
+            // Somme publiée à côté de l'archive : vérifiée avant toute extraction.
+            let want = only_sha256(&http_get(&sum_url)?.into_string().map_err(|e| e.to_string())?)
+                .ok_or_else(|| VERIFY_FAILED.to_string())?;
             let zip_path = dir.join(format!("{component}.zip"));
-            download(app, component, &url, &zip_path)?;
+            download(app, component, &url, &zip_path, Some(&want))?;
             emit("extracting");
             let r = extract(&zip_path, wanted, &dir);
             let _ = std::fs::remove_file(&zip_path);
@@ -621,19 +681,16 @@ async fn check_updates(with_ytdlp: bool) -> Result<Updates, String> {
 /// Télécharge le Setup publié, le vérifie, le lance et ferme l'app. Le Setup
 /// remplace l'app sur place puis la relance.
 fn update_app(app: &AppHandle) -> Result<(), String> {
-    use sha2::Digest;
     let release = latest_release()?;
     // Pas dans `tmp`, vidé au prochain lancement alors que le Setup tourne encore.
     let dir = data_dir().join("update");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let setup = dir.join("YoutubeDL-Studio-Setup.exe");
-    download(app, "app", &release.url, &setup)?;
-    let bytes = std::fs::read(&setup).map_err(|e| e.to_string())?;
-    let sum: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    if sum != release.sha256 {
+    // Même garantie que pour les outils : installeur vérifié par son sha256 (digest GitHub).
+    if let Err(e) = download(app, "app", &release.url, &setup, Some(&release.sha256)) {
         let _ = std::fs::remove_dir_all(&dir);
-        return Err("L'installateur téléchargé est abîmé, réessayez.".into());
+        return Err(e);
     }
     let state = app.state::<Downloads>();
     {
@@ -881,10 +938,130 @@ fn reason(errors: &[String]) -> Option<String> {
         .map(|l| l.replace("ERROR: ", "").trim().to_string())
 }
 
+// ---------------------------------------------------------------------------
+// Portée réseau : session et affinage automatique (anti-SSRF)
+// ---------------------------------------------------------------------------
+// La session (cookies YouTube) ne part que vers YouTube/Google. L'affinage
+// AUTOMATIQUE de la taille d'une playlist analyse quelques entrées ; on le limite
+// au même site que la playlist et jamais vers une adresse non routable, pour
+// qu'un flux hostile (RSS/M3U) ne fasse pas contacter le LAN, localhost ou les
+// métadonnées cloud. Une analyse/un téléchargement voulus par l'utilisateur (lien
+// collé, « Tout charger », clic) ne sont pas limités ici : seul l'éventail auto l'est.
+
+/// Sites YouTube/Google : les seuls vers qui joindre la session de l'app.
+const GOOGLE_SITES: [&str; 7] =
+    ["youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com", "ggpht.com", "google.com"];
+
+/// `host` vaut-il `suffix`, ou en est-il un sous-domaine ?
+fn host_in(host: &str, suffix: &str) -> bool {
+    host == suffix || host.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
+}
+
+fn is_google_host(host: &str) -> bool {
+    GOOGLE_SITES.iter().any(|s| host_in(host, s))
+}
+
+/// Hôte réseau d'une URL (minuscule, sans port ni point final), seulement s'il est
+/// syntaxiquement propre. None pour une recherche `ytsearch:`, un identifiant, ou
+/// tout ce qui n'est pas une URL réseau — et pour un hôte douteux (barre inverse,
+/// « @ »…) qu'un analyseur pourrait lire autrement que yt-dlp : on refuse alors.
+fn url_host(url: &str) -> Option<String> {
+    let after = url.trim().split_once("://")?.1;
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(""); // retire « user:pass@ »
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next()?, // littéral IPv6 [..]
+        None => host_port.split(':').next().unwrap_or(""),
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let clean = !host.is_empty()
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+    clean.then_some(host)
+}
+
+/// La cible est-elle YouTube/Google (ou une recherche yt-dlp, par nature YouTube) ?
+/// Décide si la session de l'app peut être jointe.
+fn is_youtube_target(url: &str) -> bool {
+    match url_host(url) {
+        Some(h) => is_google_host(&h),
+        None => !url.contains("://"), // ytsearch:…, mots : YouTube
+    }
+}
+
+/// `entry` est-il du même site que `origin` (même hôte, sous-domaine de l'autre, ou
+/// tous deux chez YouTube/Google) ? Limite l'affinage aux vraies entrées d'une
+/// playlist, pas aux URL arbitraires qu'un flux hostile y glisse.
+fn same_site(entry: &str, origin: &str) -> bool {
+    match (url_host(entry), url_host(origin)) {
+        (Some(e), Some(o)) => {
+            (is_google_host(&e) && is_google_host(&o)) || e == o || host_in(&e, &o) || host_in(&o, &e)
+        }
+        _ => false,
+    }
+}
+
+/// Adresse qu'un affinage automatique ne doit jamais contacter : boucle locale,
+/// réseau privé, lien-local (169.254.169.254 = métadonnées cloud), etc.
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_loopback() || a.is_private() || a.is_link_local() || a.is_broadcast()
+                || a.is_documentation() || a.is_unspecified() || a.is_multicast()
+                || o[0] == 0                                   // 0.0.0.0/8
+                || (o[0] == 100 && (64..128).contains(&o[1]))  // 100.64/10 (CGNAT)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)        // 198.18/15 (bancs d'essai)
+                || o[0] >= 240                                 // 240/4 (réservé/diffusion)
+        }
+        IpAddr::V6(a) => {
+            a.is_loopback() || a.is_unspecified() || a.is_multicast()
+                || (a.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 (local unique)
+                || (a.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 (lien-local)
+                || a.to_ipv4_mapped().is_some_and(|v4| is_blocked_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// L'hôte de `url` mène-t-il (ou pourrait-il mener) à une adresse non routable ?
+/// Prudent : hôte absent ou irrésoluble = bloqué (on n'affine pas plutôt que de risquer).
+fn resolves_to_blocked(url: &str) -> bool {
+    let Some(host) = url_host(url) else { return true };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_blocked_ip(ip);
+    }
+    match (host.as_str(), 0u16).to_socket_addrs() {
+        Ok(addrs) => {
+            let mut seen = false;
+            for a in addrs {
+                seen = true;
+                if is_blocked_ip(a.ip()) {
+                    return true;
+                }
+            }
+            !seen // aucune adresse résolue
+        }
+        Err(_) => true,
+    }
+}
+
 #[tauri::command]
-async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>, first: Option<u32>) -> Result<MediaInfo, String> {
+async fn analyze(app: AppHandle, url: String, cookies_browser: Option<String>, first: Option<u32>, refine_of: Option<String>) -> Result<MediaInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let session = session::resolve(&app, cookies_browser.as_deref().unwrap_or(""))?;
+        // Affinage automatique (entrée d'une playlist) : n'analyser qu'une vraie
+        // entrée du même site, jamais une adresse locale/non routable. `refine_of`
+        // = None quand l'utilisateur agit lui-même (pas de limite ici).
+        if let Some(origin) = &refine_of {
+            if !same_site(&url, origin) {
+                return Err("Entrée ignorée : autre site que la playlist.".to_string());
+            }
+            if !url_host(&url).as_deref().is_some_and(is_google_host) && resolves_to_blocked(&url) {
+                return Err("Entrée ignorée : adresse locale ou non routable.".to_string());
+            }
+        }
+        // La session (cookies de l'app) ne part que vers YouTube/Google.
+        let requested = cookies_browser.as_deref().unwrap_or("");
+        let source = if is_youtube_target(&url) { requested } else { "" };
+        let session = session::resolve(&app, source)?;
         let run = || {
             let temp = TempDir::new();
             let mut c = ytdlp(&temp);
@@ -1479,13 +1656,16 @@ async fn start_download(app: AppHandle, state: State<'_, Downloads>, job: JobReq
 
 async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running>>>, partial: Arc<Mutex<HashMap<String, WorkDir>>>, mut job: JobRequest) -> Result<(), String> {
     let section = trim::Section::parse(&job.section_start, &job.section_end)?;
-    let (app2, source) = (app.clone(), job.cookies_browser.clone());
+    // La session (cookies) ne part que vers YouTube/Google, jamais vers un autre site.
+    let source = if is_youtube_target(&job.url) { job.cookies_browser.clone() } else { String::new() };
+    let (app2, source) = (app.clone(), source);
     let session = tauri::async_runtime::spawn_blocking(move || session::resolve(&app2, &source))
         .await
         .map_err(|e| e.to_string())??;
     if job.dest.trim().is_empty() {
         return Err("Choisissez un dossier de destination.".into());
     }
+    guard::prepare(&guard::dir())?;
     let mut target = PathBuf::from(&job.dest);
     let sub = job.subfolder.as_deref().filter(|x| !x.trim().is_empty());
     // Clé USB absente : ce qui était gardé attend son retour.
@@ -1934,7 +2114,12 @@ fn explore(path: &str, select: bool) -> Result<Child, String> {
     if !Path::new(path).exists() {
         return Err(format!("Introuvable, déplacé ou supprimé : {path}"));
     }
-    let mut c = Command::new("explorer");
+    // Chemin absolu : jamais un « explorer.exe » posé ailleurs dans le PATH.
+    let explorer = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe");
+    let mut c = Command::new(explorer);
     #[cfg(windows)]
     {
         if select {
@@ -2215,6 +2400,9 @@ fn give_up(app: &AppHandle) {
 }
 
 fn main() {
+    if let Some(code) = guard::run() {
+        std::process::exit(code);
+    }
     let _ = stop_children_with_app();
     MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
     // WebView2 garde parfois plusieurs minutes en mémoire les réglages et la file : un arrêt brutal les
@@ -2506,6 +2694,89 @@ mod tests {
         let mut out = Vec::new();
         collect_entries(&page, &mut out);
         assert_eq!(out.iter().map(|e| e.item).collect::<Vec<_>>(), [Some(1), Some(2), None]);
+    }
+
+    #[test]
+    fn host_is_parsed_strictly() {
+        let h = |u: &str| url_host(u);
+        assert_eq!(h("https://www.YouTube.com/watch?v=x").as_deref(), Some("www.youtube.com"));
+        assert_eq!(h("http://host:8096/a").as_deref(), Some("host"));
+        assert_eq!(h("http://user:pass@example.com/p").as_deref(), Some("example.com"));
+        assert_eq!(h("http://[::1]:80/").as_deref(), Some("::1"));
+        assert_eq!(h("https://example.com./").as_deref(), Some("example.com")); // point final retiré
+        // Pas d'URL réseau, ou hôte douteux : refusé (pas de divergence avec yt-dlp).
+        assert_eq!(h("ytsearch15:chat mignon"), None);
+        assert_eq!(h("not a url"), None);
+        assert_eq!(h(r"http://youtube.com\@evil.com/"), Some("evil.com".into())); // « \ » reste dans l'userinfo
+        assert_eq!(h("http://evil.com\\.youtube.com/"), None); // barre inverse dans l'hôte -> refus
+    }
+
+    #[test]
+    fn session_goes_only_to_youtube_google() {
+        for u in ["https://www.youtube.com/watch?v=x", "https://youtu.be/x", "https://music.youtube.com/x",
+                  "https://redirector.googlevideo.com/v", "ytsearch5:chat", "des mots"] {
+            assert!(is_youtube_target(u), "{u}");
+        }
+        for u in ["https://vimeo.com/1", "http://169.254.169.254/latest/meta-data/", "http://192.168.1.1/",
+                  "https://evilyoutube.com/x", "https://youtube.com.evil.net/x"] {
+            assert!(!is_youtube_target(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn auto_refine_stays_on_the_playlist_site() {
+        // Vraie playlist : les entrées sont du même site.
+        assert!(same_site("https://www.youtube.com/watch?v=x", "https://www.youtube.com/playlist?list=PL"));
+        assert!(same_site("https://youtu.be/x", "https://www.youtube.com/playlist?list=PL")); // famille Google
+        assert!(same_site("https://soundcloud.com/u/s/1", "https://soundcloud.com/u/sets/s"));
+        assert!(same_site("https://player.vimeo.com/video/1", "https://vimeo.com/album/9"));
+        // Flux hostile : les entrées pointent ailleurs -> pas d'affinage auto.
+        assert!(!same_site("http://169.254.169.254/latest/", "http://attacker.example/pl"));
+        assert!(!same_site("http://192.168.0.5/admin", "http://attacker.example/pl"));
+        assert!(!same_site("https://victim-intranet.example/x", "http://attacker.example/pl"));
+    }
+
+    #[test]
+    fn blocked_addresses_are_recognized() {
+        let v4 = |s: &str| is_blocked_ip(s.parse::<IpAddr>().unwrap());
+        for s in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "172.16.0.1", "172.31.255.1", "169.254.169.254",
+                  "0.0.0.0", "100.64.0.1", "198.18.0.1", "240.0.0.1", "255.255.255.255", "224.0.0.1",
+                  "::1", "::", "fe80::1", "fc00::1", "fd12::1", "::ffff:127.0.0.1"] {
+            assert!(v4(s), "doit être bloqué : {s}");
+        }
+        for s in ["8.8.8.8", "142.250.1.1", "172.15.0.1", "172.32.0.1", "100.63.0.1", "2600::1"] {
+            assert!(!v4(s), "doit être autorisé : {s}");
+        }
+        // Un littéral IP non routable est refusé sans DNS.
+        assert!(resolves_to_blocked("http://169.254.169.254/latest/meta-data/"));
+        assert!(resolves_to_blocked("http://[::1]:9000/"));
+    }
+
+    #[test]
+    fn tool_checksums_are_parsed() {
+        // Relevé réel de yt-dlp (extrait) : prendre la ligne de « yt-dlp.exe », pas « yt-dlp ».
+        let sums = "64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf  yt-dlp\n\
+                    4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6  yt-dlp.exe\n\
+                    838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7  yt-dlp_win.zip\n";
+        assert_eq!(sha256_for(sums, "yt-dlp.exe").as_deref(), Some("4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6"));
+        assert_eq!(sha256_for(sums, "ffmpeg.exe"), None);
+        // ffmpeg : hash nu. Deno : bloc « Hash : <HEX> » (mis en minuscules).
+        assert_eq!(only_sha256("b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd\n").as_deref(),
+                   Some("b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"));
+        let deno = "\nAlgorithm : SHA256\nHash      : A450F28DE01BCAD49005EB4A1963883E871C19A0A1F642292882E5D079F3482D\nPath      : C:\\a\\deno-x86_64-pc-windows-msvc.zip\n";
+        assert_eq!(only_sha256(deno).as_deref(), Some("a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d"));
+        assert!(!is_sha256("xyz") && !is_sha256(&"a".repeat(63)) && is_sha256(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn a_tampered_download_is_rejected() {
+        // sha256("abc") connu : accepté ; tout autre condensé : refusé.
+        let path = std::env::temp_dir().join(format!("ydl-sum-{}.bin", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(check_sha256(&path, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").is_ok());
+        assert!(check_sha256(&path, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD").is_ok()); // casse ignorée
+        assert!(check_sha256(&path, &"0".repeat(64)).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

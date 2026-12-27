@@ -1,5 +1,14 @@
 # Historique des versions
 
+## 1.8.4 — 26 décembre 2026
+
+Sécurité : nouvelle vérification complète, mise à jour conseillée.
+
+- Un site malveillant ne peut plus pousser FFmpeg à contacter un serveur de son choix par une fausse vidéo (fuite possible d'une empreinte de votre session Windows).
+- Analyser une playlist n'interroge plus que des vidéos du même site, jamais une adresse de votre réseau local.
+- Votre session YouTube n'est plus envoyée qu'à YouTube et Google, à aucun autre site.
+- yt-dlp, FFmpeg et Deno téléchargés sont vérifiés par une somme de contrôle.
+
 ## 1.8.3 — 26 décembre 2026
 
 Sécurité : mise à jour conseillée à tous.

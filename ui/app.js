@@ -93,6 +93,34 @@ const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(
 // Adresse d'image sans caractère qui permettrait de sortir de url('…').
 const thumb = (u) => (/^https?:/i.test(u || "") ? esc(String(u).replace(/['"()\\\s<>]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0"))) : "");
 
+// --- Portée de l'affinage automatique de la taille (anti-SSRF, voir main.rs) ---
+// On n'analyse automatiquement quelques entrées d'une playlist (pour affiner la
+// taille) que si elles sont du même site que la playlist, et jamais une adresse
+// locale évidente. Le moteur Rust le garantit ; ici on reste cohérent : ne pas
+// afficher « calcul… » quand rien ne sera réellement analysé.
+const GOOGLE = ["youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com", "ggpht.com", "google.com"];
+const hostOf = (u) => { try { return new URL(u).hostname.replace(/\.$/, "").toLowerCase(); } catch { return ""; } };
+const hostIn = (h, s) => h === s || h.endsWith("." + s);
+const isGoogleHost = (h) => GOOGLE.some((s) => hostIn(h, s));
+const sameSite = (a, b) => {
+  const e = hostOf(a), o = hostOf(b);
+  return !!e && !!o && ((isGoogleHost(e) && isGoogleHost(o)) || e === o || hostIn(e, o) || hostIn(o, e));
+};
+// Adresse non routable évidente, en littéral (le moteur vérifie aussi par résolution DNS).
+function blockedLiteral(h) {
+  if (h.includes(":")) return true; // littéral IPv6 : prudence
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!m) return false;
+  const a = +m[1], b = +m[2];
+  return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+}
+// Cette entrée sera-t-elle réellement analysée pour affiner la taille ?
+const willRefine = (entryUrl, originUrl) => {
+  const e = hostOf(entryUrl);
+  return !!e && sameSite(entryUrl, originUrl) && (isGoogleHost(e) || !blockedLiteral(e));
+};
+
 function toast(msg, kind = "") {
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
@@ -290,6 +318,7 @@ let analysis = 0; // numéro de la dernière analyse : une réponse plus ancienn
 const GONE = /^\[(Private|Deleted) video\]$/;
 const entryKey = (e) => `${e.item || ""} ${e.url}`;
 const FIRST = 500; // une grande chaîne demande près d'une minute : la suite se charge à la demande
+const ALL = 20000; // « Tout charger » : borne large (au-delà d'une vraie playlist YouTube) pour ne pas tout garder en mémoire
 
 async function analyze() {
   const url = urlInput.value.trim(), words = isUrl(url) ? "" : url;
@@ -324,7 +353,7 @@ async function loadAll() {
   const run = analysis, old = info;
   let found;
   old.loading = true; renderCounts();
-  try { found = await analyzeWithSession(analyzedUrl); } catch (err) { if (run === analysis) toast(explain(String(err)).text, "err"); }
+  try { found = await analyzeWithSession(analyzedUrl, ALL); } catch (err) { if (run === analysis) toast(explain(String(err)).text, "err"); }
   if (run !== analysis) return;
   old.loading = false;
   if (found) {
@@ -343,13 +372,18 @@ async function loadAll() {
 // Une playlist ne donne que les durées : analyser quelques vidéos, l'une après
 // l'autre, donne le vrai débit de cette playlist.
 async function refineSize(run) {
+  // Seulement de vraies entrées du même site que la playlist : un flux hostile
+  // (RSS/M3U) ne doit pas faire analyser des URL arbitraires (LAN, métadonnées…).
+  const sample = sampleEntries(info.entries.filter((e) => willRefine(e.url, info.url)));
+  if (!sample.length) return; // rien à affiner ici : pas de « calcul… », rien n'est contacté
   sampling = true; updateSize();
-  for (const e of sampleEntries(info.entries)) {
+  for (const e of sample) {
     try {
-      const v = await invoke("analyze", { url: e.url, cookiesBrowser: lastGood || null });
+      // `refineOf` dit au moteur que c'est un affinage auto : il revérifie le site et l'adresse.
+      const v = await invoke("analyze", { url: e.url, cookiesBrowser: lastGood || null, refineOf: info.url });
       if (run !== analysis) return;
       if (v.kind === "video") known.set(e.url, v);
-    } catch { /* vidéo privée ou supprimée : l'estimation reste moins précise */ }
+    } catch { /* vidéo privée/supprimée, ou entrée hors site : l'estimation reste moins précise */ }
     if (run !== analysis) return;
     updateSize();
   }
