@@ -29,7 +29,7 @@ const DEFAULTS = {
   embedThumbnail: true, embedMetadata: true, embedChapters: true,
   subtitles: false, subLangs: "", sponsorblock: false, keepMtime: false,
   template: "title", cookiesBrowser: "auto", settingsVersion: 2, rateLimit: "", fragments: 4, parallel: 2,
-  plSubfolder: true, plNumber: true,
+  plSubfolder: true, plNumber: true, onlyVideo: false,
 };
 const stored = safeParse(localStorage.getItem("ytdl-settings"));
 // Avant la 1.2.0, la session était à choisir à la main : passe en automatique.
@@ -88,6 +88,9 @@ const videoId = (url) => /^https?:\/\/(?:(?:www|m|music)\.)?(?:youtube\.com\/(?:
 const onlyVideo = (url) => (/[?&]list=/.test(url) && videoId(url) ? `https://www.youtube.com/watch?v=${videoId(url)}` : "");
 // « Mix » : des centaines de vidéos que YouTube ajoute tout seul au lien. (RDCLAK : une vraie playlist de YouTube Music.)
 const MIX = /[?&]list=RD(?!CLAK)/;
+/** La case « Seulement cette vidéo » ne sert que pour ces liens. Un mix : toujours la vidéo seule. */
+const inPlaylist = (url) => !!onlyVideo(url) && !MIX.test(url);
+const showOnly = () => $("#only-row").classList.toggle("hidden", !inPlaylist(urlInput.value.trim()));
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
 // Adresse d'image sans caractère qui permettrait de sortir de url('…').
@@ -324,6 +327,7 @@ async function analyze() {
   const url = urlInput.value.trim(), words = isUrl(url) ? "" : url;
   if (!url) { urlInput.focus(); return; }
   if (words && !isSearch(words)) { toast(L("Ce n'est pas un lien valide (il doit commencer par http)."), "err"); return; }
+  showOnly();
   const btn = $("#btn-analyze");
   if (url === analyzedUrl && btn.disabled) return; // déjà en cours
   if (toolsMissing) return; // yt-dlp pas encore là : analysé juste après
@@ -333,7 +337,7 @@ async function analyze() {
   analyzedUrl = url;
   info = null; lastError = null; known = new Map(); sampling = false; renderPreviewLoading(); updateDownloadBtn();
   try {
-    const found = await analyzeWithSession(words ? `ytsearch15:${words}` : (MIX.test(url) && onlyVideo(url)) || url, FIRST);
+    const found = await analyzeWithSession(words ? `ytsearch15:${words}` : ((settings.onlyVideo || MIX.test(url)) && onlyVideo(url)) || url, FIRST);
     if (run !== analysis) return;
     info = { ...found, words };
     touched = false; filter = "";
@@ -347,6 +351,14 @@ async function analyze() {
     updateDownloadBtn(); updateAvailability();
   }
 }
+
+$("#only-video").checked = settings.onlyVideo;
+$("#only-video").addEventListener("change", (e) => {
+  settings.onlyVideo = e.target.checked; save();
+  if (!analyzedUrl) return; // lien pas encore analysé
+  analyzedUrl = ""; // recommencer, même si l'autre analyse n'est pas finie
+  analyze();
+});
 
 /** Le reste d'une longue liste. Elle reste utilisable pendant ce temps : ne rien perdre de ce qui y a été fait. */
 async function loadAll() {
@@ -423,6 +435,7 @@ urlInput.addEventListener("paste", (e) => {
 
 // Lien effacé ou modifié : son analyse, ou celle en cours, n'a plus lieu d'être.
 urlInput.addEventListener("input", () => {
+  showOnly();
   if (!analyzedUrl || urlInput.value.trim() === analyzedUrl) return;
   analysis++; analyzedUrl = "";
   info = null; lastError = null; known = new Map(); selected = new Set(); filter = ""; sampling = false;
@@ -645,7 +658,7 @@ function renderPreview() {
       </div>`;
     markDone();
   } else {
-    const only = onlyVideo(analyzedUrl), title = esc(info.words ? L("Résultats pour « {0} »", info.words) : titleText(info.title));
+    const title = esc(info.words ? L("Résultats pour « {0} »", info.words) : titleText(info.title));
     preview.innerHTML = `
       <div class="playlist ${info.words ? "search" : ""}">
         <div class="pl-head">
@@ -653,7 +666,7 @@ function renderPreview() {
           <div class="vinfo">
             <h3 title="${title}">${title}</h3>
             <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span id="pl-count"></span><span id="pl-total"></span><span class="size-now"></span></div>
-            <div class="pl-more">${only ? `<button class="btn small" id="pl-only">${esc(L("Seulement cette vidéo"))}</button>` : ""}<button class="btn small" id="pl-all"></button></div>
+            <div class="pl-more"><button class="btn small" id="pl-all"></button></div>
           </div>
         </div>
         <div class="pl-tools">
@@ -671,7 +684,6 @@ function renderPreview() {
       </div>`;
     renderCounts(); renderPlaylistItems();
     $("#pl-all").onclick = loadAll;
-    if (only) $("#pl-only").onclick = () => { urlInput.value = only; analyze(); };
     $("#pl-filter").addEventListener("input", (e) => { filter = e.target.value.toLowerCase(); renderPlaylistItems(); });
     const visible = () => info.entries.map((e, i) => i).filter((i) => !filter || info.entries[i].title.toLowerCase().includes(filter));
     $("#sel-all").onclick = () => { touched = true; visible().forEach((i) => selected.add(i)); markDone(); };

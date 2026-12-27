@@ -1,5 +1,9 @@
 # Historique des versions
 
+## 1.8.7 — 27 décembre 2026
+
+- Lien d'une vidéo qui fait partie d'une playlist : une case « Seulement cette vidéo » apparaît sous le lien. Cochée, l'app ne prend que cette vidéo, et s'en souvient pour les prochains liens.
+
 ## 1.8.6 — 27 décembre 2026
 
 - L'analyse et les téléchargements ne restent plus bloqués quand l'IPv6 de la connexion est en panne : l'app s'en rend compte et passe par l'IPv4, comme le fait un navigateur.
