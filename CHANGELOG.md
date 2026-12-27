@@ -1,5 +1,10 @@
 # Historique des versions
 
+## 1.8.6 — 27 décembre 2026
+
+- L'analyse et les téléchargements ne restent plus bloqués quand l'IPv6 de la connexion est en panne : l'app s'en rend compte et passe par l'IPv4, comme le fait un navigateur.
+- Retiré : le contournement du service WMI ajouté en 1.8.5. Ce n'était pas la cause.
+
 ## 1.8.5 — 27 décembre 2026
 
 - L'analyse d'un lien pouvait tourner sans fin : au démarrage, yt-dlp attend un service de Windows (WMI) qui peut ne pas répondre. Il s'en passe maintenant.

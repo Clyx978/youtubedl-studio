@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -153,11 +153,49 @@ fn common_args() -> Vec<String> {
     // Un yt-dlp installé par pip peut ne pas avoir ce module, sans lequel YouTube ne
     // donne que peu de formats. yt-dlp.exe l'a déjà et ne télécharge rien.
     a.extend(["--remote-components".into(), "ejs:github".into()]);
+    if ipv6_broken() {
+        a.push("--force-ipv4".into());
+    }
     // Jamais le vrai ffmpeg (voir guard.rs) : si la garde manque, yt-dlp se passe de lui.
     let _ = guard::prepare(&guard::dir());
     a.push("--ffmpeg-location".into());
     a.push(guard::dir().to_string_lossy().into_owned());
     a
+}
+
+/// L'IPv6 de cette connexion ne mène nulle part, alors que l'IPv4 marche ? Un navigateur change de
+/// chemin aussitôt ; yt-dlp attend 20 s à chaque adresse, plusieurs fois : il semble bloqué.
+fn ipv6_broken() -> bool {
+    static CHECKED: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    // Revu de temps en temps : un portable change de réseau.
+    if let Some((_, broken)) = checked.filter(|(t, _)| t.elapsed().as_secs() < 600) {
+        return broken;
+    }
+    let proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter().any(|k| std::env::var_os(k).is_some());
+    // Avec un proxy, c'est lui qui choisit le chemin.
+    let broken = !proxy && windows_proxy().is_none() && {
+        let all = ("www.youtube.com", 443).to_socket_addrs().map(Vec::from_iter).unwrap_or_default();
+        let (v4, v6): (Vec<_>, Vec<_>) = all.into_iter().partition(|a| a.is_ipv4());
+        only_ipv4_works(&v4, &v6)
+    };
+    *checked = Some((std::time::Instant::now(), broken));
+    broken
+}
+
+fn only_ipv4_works(v4: &[SocketAddr], v6: &[SocketAddr]) -> bool {
+    // Une vraie page : parfois la connexion s'ouvre, puis plus rien n'arrive.
+    let works = |to: &[SocketAddr]| {
+        let (Some(&to), Ok(tls)) = (to.first(), ureq::native_tls::TlsConnector::new()) else { return false };
+        let agent = ureq::AgentBuilder::new()
+            .tls_connector(Arc::new(tls))
+            .timeout(std::time::Duration::from_secs(3))
+            .redirects(0)
+            .resolver(move |_: &str| Ok(vec![to]))
+            .build();
+        !matches!(agent.get("https://www.youtube.com/generate_204").call(), Err(ureq::Error::Transport(_)))
+    };
+    !v6.is_empty() && !works(v6) && works(v4)
 }
 
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -182,27 +220,8 @@ fn ytdlp(temp: &TempDir) -> Command {
 fn in_temp(mut c: Command, temp: &TempDir) -> Command {
     if temp.0.is_dir() {
         c.env("TEMP", &temp.0).env("TMP", &temp.0);
-        let dir = temp.0.clone();
-        std::thread::spawn(move || skip_wmi(&dir));
     }
     c
-}
-
-/// Au démarrage, yt-dlp.exe demande la version de Windows au service WMI et l'attend : si ce service
-/// est figé, il ne va jamais plus loin. Sans ce module, Python s'en passe. yt-dlp.exe le décompresse
-/// dans `dir` avant de s'en servir : l'effacer à temps suffit. Trop tard, il est utilisé comme avant.
-fn skip_wmi(dir: &Path) {
-    let start = std::time::Instant::now();
-    while start.elapsed().as_secs() < 30 {
-        let Ok(found) = std::fs::read_dir(dir) else { return }; // yt-dlp a fini
-        for d in found.flatten().filter(|d| d.file_name().to_string_lossy().starts_with("_MEI")) {
-            // Refusé tant qu'il est en cours d'écriture.
-            if std::fs::remove_file(d.path().join("_wmi.pyd")).is_ok() {
-                return;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
 }
 
 /// Lance un programme et rend ce qu'il a écrit. Resté muet `start` depuis son lancement, ou `silence`
@@ -1728,7 +1747,10 @@ async fn prepare_download(app: AppHandle, map: Arc<Mutex<HashMap<String, Running
     // La session (cookies) ne part que vers YouTube/Google, jamais vers un autre site.
     let source = if is_youtube_target(&job.url) { job.cookies_browser.clone() } else { String::new() };
     let (app2, source) = (app.clone(), source);
-    let session = tauri::async_runtime::spawn_blocking(move || session::resolve(&app2, &source))
+    let session = tauri::async_runtime::spawn_blocking(move || {
+        ipv6_broken(); // peut prendre 3 s : avant le verrou de `launch`, qu'attend « Annuler »
+        session::resolve(&app2, &source)
+    })
         .await
         .map_err(|e| e.to_string())??;
     if job.dest.trim().is_empty() {
@@ -2560,6 +2582,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notices_a_dead_ipv6() {
+        // Accepte la connexion, puis ne répond jamais.
+        let silent = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let dead = [silent.local_addr().unwrap()];
+        let good: Vec<_> = ("www.youtube.com", 443).to_socket_addrs().unwrap().filter(|a| a.is_ipv4()).collect();
+        let begun = std::time::Instant::now();
+        assert!(only_ipv4_works(&good, &dead));
+        assert!(begun.elapsed().as_secs() < 6);
+        assert!(!only_ipv4_works(&good, &[])); // pas d'IPv6 : rien à éviter
+        assert!(!only_ipv4_works(&good, &good)); // le second chemin répond
+        assert!(!only_ipv4_works(&[], &dead)); // hors ligne : ne rien imposer
+    }
+
+    #[test]
     fn stops_a_silent_program() {
         let ms = std::time::Duration::from_millis;
         let run = |script: &str, start, silence| {
@@ -2573,18 +2609,6 @@ mod tests {
         assert!(begun.elapsed().as_secs() < 15);
         let out = run("echo a& echo b>&2& exit 3", 20000, 20000).unwrap();
         assert_eq!((out.status.code(), out.stdout.as_slice(), out.stderr.as_slice()), (Some(3), &b"a\r\n"[..], &b"b\r\n"[..]));
-    }
-
-    #[test]
-    fn removes_only_the_wmi_module() {
-        let temp = TempDir::new();
-        let dir = temp.0.join("_MEI1");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("_wmi.pyd"), "").unwrap();
-        std::fs::write(dir.join("_ssl.pyd"), "").unwrap();
-        skip_wmi(&temp.0);
-        assert!(!dir.join("_wmi.pyd").exists() && dir.join("_ssl.pyd").exists());
-        skip_wmi(&temp.0.join("absent")); // rend la main aussitôt
     }
 
     #[test]
