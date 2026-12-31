@@ -339,7 +339,7 @@ pub async fn youtube_login(app: AppHandle) -> Result<bool, String> {
         let window = WebviewWindowBuilder::new(&app, "login", WebviewUrl::External(LOGIN_URL.parse().unwrap()))
             .title(login_title())
             .theme(Some(tauri::Theme::Dark)) // la page de Google suit ce thème : pas de blanc avant elle
-            .background_color(tauri::window::Color(11, 11, 18, 255))
+            .background_color(tauri::window::Color(17, 17, 19, 255))
             .inner_size(540.0, 760.0)
             .center()
             .on_navigation(|u| matches!(u.scheme(), "https" | "about" | "blob" | "data"))

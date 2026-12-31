@@ -1,5 +1,16 @@
 # Historique des versions
 
+## 1.9.0 — 31 décembre 2026
+
+Même disposition, apparence plus sobre. Aucune fonction retirée.
+
+- Fini le dégradé rose et violet, les halos et les taches de couleur : des gris unis et un seul rouge, plus calme, pour l'action principale, les réglages choisis et la progression.
+- L'icône garde son dessin, dans ce même rouge.
+- Étiquettes en minuscules et textes gris plus lisibles.
+- Les messages s'affichent en bas à droite : ils ne cachent plus « Télécharger ».
+- L'app respecte le réglage de Windows qui supprime les animations.
+- Corrigé : étiquettes collées aux boutons du dessus, miniatures étirées dans la file.
+
 ## 1.8.7 — 27 décembre 2026
 
 - Lien d'une vidéo qui fait partie d'une playlist : une case « Seulement cette vidéo » apparaît sous le lien. Cochée, l'app ne prend que cette vidéo, et s'en souvient pour les prochains liens.
