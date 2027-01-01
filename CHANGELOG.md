@@ -1,5 +1,18 @@
 # Historique des versions
 
+## 1.10.0 — 1er janvier 2027
+
+Nouvelle mise en page, mêmes fonctions.
+
+- Deux volets bord à bord, séparés par leur teinte : les réglages à gauche, la file à droite, plus étroite.
+- « Télécharger » et la taille estimée restent toujours visibles, en bas des réglages.
+- « Analyser » devient un bouton discret dans la barre du lien : le rouge est réservé à « Télécharger », aux réglages choisis et à la progression.
+- Réglages alignés sur un même axe : libellé à gauche, choix à droite. Options avancées rangées en trois groupes : Contenu, Fichiers, Réseau.
+- En haut, les composants et « Mettre à jour » sont réunis, puis viennent la langue et le compte.
+- Chiffres de même largeur : résolutions, tailles et durées ne bougent plus quand elles changent.
+- File : une ligne par téléchargement, sans cadre ; la barre disparaît une fois le téléchargement fini.
+- Composant manquant : l'alerte reste visible même dans une petite fenêtre.
+
 ## 1.9.0 — 31 décembre 2026
 
 Même disposition, apparence plus sobre. Aucune fonction retirée.

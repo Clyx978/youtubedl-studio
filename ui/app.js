@@ -504,7 +504,7 @@ function renderPreviewLoading() {
   preview.className = "preview filled";
   preview.innerHTML = `
     <div class="skeleton" role="status">
-      <div class="sk" style="width:220px;aspect-ratio:16/9;border-radius:12px"></div>
+      <div class="sk thumb"></div>
       <div style="flex:1;display:flex;flex-direction:column;gap:10px;padding-top:4px">
         <div class="sk" style="height:18px;width:85%"></div>
         <div class="sk" style="height:18px;width:60%"></div>
@@ -630,10 +630,10 @@ function renderPreviewError(msg) {
   preview.className = "preview";
   preview.innerHTML = `
     <div class="empty-state">
-      <div class="empty-art" style="background:rgba(248,113,113,.1)"><svg class="err-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h0"/></svg></div>
+      <div class="empty-art bad"><svg class="err-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h0"/></svg></div>
       <p><b>${esc(isUrl(analyzedUrl) ? L("Impossible d'analyser ce lien") : L("La recherche a échoué"))}</b></p>
       <p class="muted" style="max-width:460px;user-select:text">${esc(ex.text)}</p>
-      ${ex.login ? `<div class="login-actions"><button class="btn primary small" data-login>${esc(L("Se connecter à YouTube"))}</button></div>` : ""}
+      ${ex.login ? `<div class="login-actions"><button class="btn primary" data-login>${esc(L("Se connecter à YouTube"))}</button></div>` : ""}
     </div>`;
 }
 
@@ -666,15 +666,15 @@ function renderPreview() {
           <div class="vinfo">
             <h3 title="${title}">${title}</h3>
             <div class="meta">${info.uploader ? `<span>${esc(info.uploader)}</span>` : ""}<span id="pl-count"></span><span id="pl-total"></span><span class="size-now"></span></div>
-            <div class="pl-more"><button class="btn small" id="pl-all"></button></div>
+            <div class="pl-more"><button class="btn" id="pl-all"></button></div>
           </div>
         </div>
         <div class="pl-tools">
           <span class="sel-count" id="sel-count"></span>
           <input type="search" id="pl-filter" placeholder="${esc(L("Filtrer…"))}" value="${esc(filter)}" />
-          <button class="btn ghost small" id="sel-all">${L("Tout")}</button>
-          <button class="btn ghost small" id="sel-none">${L("Aucun")}</button>
-          <button class="btn ghost small" id="sel-invert">${L("Inverser")}</button>
+          <button class="btn flat" id="sel-all">${L("Tout")}</button>
+          <button class="btn flat" id="sel-none">${L("Aucun")}</button>
+          <button class="btn flat" id="sel-invert">${L("Inverser")}</button>
         </div>
         <div class="pl-list" id="pl-list"></div>
         <div class="pl-opts ${info.words ? "hidden" : ""}">
@@ -790,7 +790,6 @@ function bindInput(id, key, num) {
 
 function setMode(m) {
   settings.mode = m; save();
-  $("#mode-seg").classList.toggle("audio", m === "audio");
   $$("#mode-seg button").forEach((b) => { b.classList.toggle("active", b.dataset.mode === m); b.setAttribute("aria-pressed", b.dataset.mode === m); });
   $("#video-opts").classList.toggle("hidden", m !== "video");
   $("#audio-opts").classList.toggle("hidden", m !== "audio");
@@ -1174,7 +1173,7 @@ function jobHtml(j) {
       <div class="jtop"><span class="jtitle" title="${esc(titleText(j.title))}">${esc(titleText(j.title) || j.req.url)}</span><span class="jactions">${actions.join("")}</span></div>
       <div class="bar"><span style="width:${pct}%"></span></div>
       <div class="jsub"><span class="st">${esc(statusText(j))}</span><span>${esc(describe(j.req))}${j.mode === "video" && j.status === "done" && j.resolution ? ` · <b>${esc(j.resolution)}</b>` : ""}</span><span class="sp">${esc(right)}</span></div>
-      ${j.status === "error" && j.message ? `<div class="err">${esc(explain(j.message).text)}${explain(j.message).login ? `<br><button class="btn small" data-login>${esc(L("Se connecter à YouTube"))}</button>` : ""}</div>` : ""}
+      ${j.status === "error" && j.message ? `<div class="err">${esc(explain(j.message).text)}${explain(j.message).login ? `<br><button class="btn" data-login>${esc(L("Se connecter à YouTube"))}</button>` : ""}</div>` : ""}
       ${["done", "cancelled"].includes(j.status) && j.message ? `<div class="err">${esc(Lmsg(j.message))}</div>` : ""}
     </div>`;
 }
